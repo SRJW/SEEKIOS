@@ -17,6 +17,63 @@ public enum UserStatus: UInt32, Equatable, Sendable {
     case online = 2
 }
 
+public struct UserStats: Equatable, Sendable {
+    public let username: String
+    public let averageSpeed: UInt32
+    public let uploadCount: UInt64
+    public let files: UInt32
+    public let folders: UInt32
+
+    public init(username: String, averageSpeed: UInt32, uploadCount: UInt64, files: UInt32, folders: UInt32) {
+        self.username = username
+        self.averageSpeed = averageSpeed
+        self.uploadCount = uploadCount
+        self.files = files
+        self.folders = folders
+    }
+}
+
+public struct UserInfo: Equatable, Sendable {
+    public let username: String
+    public let description: String
+    public let totalUploads: UInt32
+    public let queueSize: UInt32
+    public let slotsFree: Bool
+
+    public init(username: String, description: String, totalUploads: UInt32, queueSize: UInt32, slotsFree: Bool) {
+        self.username = username
+        self.description = description
+        self.totalUploads = totalUploads
+        self.queueSize = queueSize
+        self.slotsFree = slotsFree
+    }
+}
+
+public struct PrivateMessage: Identifiable, Equatable, Codable, Sendable {
+    public let id: String
+    public let serverMessageID: UInt32?
+    public let timestamp: Date
+    public let username: String
+    public let text: String
+    public let isIncoming: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        serverMessageID: UInt32? = nil,
+        timestamp: Date = Date(),
+        username: String,
+        text: String,
+        isIncoming: Bool
+    ) {
+        self.id = id
+        self.serverMessageID = serverMessageID
+        self.timestamp = timestamp
+        self.username = username
+        self.text = text
+        self.isIncoming = isIncoming
+    }
+}
+
 public struct DistributedParent: Equatable, Sendable {
     public let username: String
     public let ip: String

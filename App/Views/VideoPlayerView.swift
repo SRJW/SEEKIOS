@@ -25,7 +25,6 @@ struct VideoPlaybackItem: Identifiable {
 struct VideoPlayerSheet: View {
     let url: URL
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var player: Player
 
     @State private var avPlayer: AVPlayer?
     @State private var loadError: String?
@@ -93,10 +92,6 @@ struct VideoPlayerSheet: View {
     }
 
     private func startPlayback() {
-        // Pause Seekios music playback so audio sessions don't overlap.
-        if player.isPlaying {
-            player.pause()
-        }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback)
         try? session.setActive(true)
@@ -130,10 +125,9 @@ struct VideoPlayerSheet: View {
         avPlayer?.pause()
         avPlayer?.replaceCurrentItem(with: nil)
         avPlayer = nil
-        AudioSessionCoordinator.shared.updatePlaybackState(
-            isPlaying: player.isPlaying,
-            hasTrack: player.current != nil
-        )
+        if BackgroundKeeper.shared.isRunning {
+            BackgroundKeeper.shared.start(forceRestart: true)
+        }
     }
 }
 

@@ -2,17 +2,12 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var soulseek: SoulseekModel
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var player: Player
+    @EnvironmentObject private var files: LocalFilesStore
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var server: WiFiTransferServer
 
-    @AppStorage(AppSettings.artworkLookupKey) private var artworkLookup = true
-    @AppStorage(AppSettings.lyricsLookupKey) private var lyricsLookup = true
     @AppStorage(AppSettings.backgroundTransfersKey) private var backgroundTransfers = true
     @AppStorage(AppSettings.transferActivityKey) private var transferActivity = true
-    @AppStorage(AppSettings.showMissingKey) private var showMissing = true
-    @AppStorage(AppSettings.musicBrainzKey) private var musicBrainz = true
     @AppStorage(AppSettings.seedingKey) private var seeding = false
     @AppStorage(AppSettings.sharingEnabledKey) private var sharingEnabled = false
     @AppStorage(AppSettings.shareOnWiFiOnlyKey) private var shareOnWiFiOnly = true
@@ -21,14 +16,19 @@ struct SettingsView: View {
     @AppStorage(AppSettings.maxConcurrentDownloadsKey) private var maxConcurrentDownloads = 4
     @AppStorage(AppSettings.maxConcurrentUploadsKey) private var maxConcurrentUploads = 2
     @AppStorage(AppSettings.maxQueuedPerPeerKey) private var maxQueuedPerPeer = 10
+    @AppStorage(AppSettings.downloadSpeedLimitKey) private var downloadSpeedLimitKBps = 0
+    @AppStorage(AppSettings.uploadSpeedLimitKey) private var uploadSpeedLimitKBps = 0
+    @AppStorage(AppSettings.autoRetryOnPeerOnlineKey) private var autoRetryOnPeerOnline = true
+    @AppStorage(AppSettings.autoClearCompletedKey) private var autoClearCompleted = false
+    @AppStorage(AppSettings.notifyOnCompleteKey) private var notifyOnComplete = true
+    @AppStorage(AppSettings.wishlistAutoSearchKey) private var wishlistAutoSearch = true
 
     @State private var username = ""
     @State private var didSeedUsername = false
     @State private var password = ""
-    @State private var showDownloadsFolderSheet = false
-    @State private var showPeersSheet = false
-    @State private var storage: StorageBreakdown?
     @State private var cleanupMessage: String?
+
+    private static let speedPresetsKBps = [0, 250, 500, 1024, 2048, 5120, 10240]
 
     private var folderStructure: Binding<DownloadFolderStructure> {
         Binding(
@@ -44,6 +44,15 @@ struct SettingsView: View {
             return "v\(shortVersion) (\(buildNumber))"
         }
         return "v\(shortVersion)"
+    }
+
+    private func speedLimitLabel(_ kbps: Int) -> String {
+        if kbps <= 0 { return "Unlimited" }
+        if kbps >= 1024 {
+            let mb = Double(kbps) / 1024.0
+            return mb == mb.rounded() ? "\(Int(mb)) MB/s" : String(format: "%.1f MB/s", mb)
+        }
+        return "\(kbps) KB/s"
     }
 
     var body: some View {
@@ -68,10 +77,6 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                 }
 
-                Section {
-                    NavigationLink { StatsView() } label: { StatsPreview() }
-                }
-
                 soulseekSection
 
                 Section {
@@ -82,24 +87,32 @@ struct SettingsView: View {
                     Stepper(value: $maxConcurrentDownloads, in: 1...16) {
                         LabeledContent("Max Concurrent Downloads", value: "\(maxConcurrentDownloads)")
                     }
+                    Picker("Download Speed Limit", selection: $downloadSpeedLimitKBps) {
+                        ForEach(Self.speedPresetsKBps, id: \.self) { limit in
+                            Text(speedLimitLabel(limit)).tag(limit)
+                        }
+                    }
                     Stepper(value: $maxQueuedPerPeer, in: 1...50) {
                         LabeledContent("Max Queued per Peer", value: "\(maxQueuedPerPeer)")
                     }
-                    Button {
-                        showPeersSheet = true
-                    } label: {
-                        LabeledContent("Favorite & Blocked Users", value: "\(soulseek.favoriteUsers.count) / \(soulseek.blockedUsers.count)")
-                    }
+                    Toggle("Auto-Retry When Peer Comes Online", isOn: $autoRetryOnPeerOnline)
+                    Toggle("Auto-Clear Completed Downloads", isOn: $autoClearCompleted)
+                    Toggle("Notify When Downloads Finish", isOn: $notifyOnComplete)
+                    Toggle("Automatic Wishlist Search", isOn: $wishlistAutoSearch)
                 } header: {
-                    Text("Soulseek Transfers")
+                    Text("Transfers & Automation")
                 } footer: {
-                    Text("Opening a TCP listen port lets Seekios receive indirect transfers from firewalled peers (just like Nicotine+).")
+                    let minutes = max(1, Int(soulseek.wishlistIntervalSeconds) / 60)
+                    Text("Opening a TCP listen port lets Seekios receive indirect transfers from firewalled peers (just like Nicotine+). Automatic Wishlist runs every ~\(minutes) min while connected.")
                 }
                 .onChange(of: maxConcurrentDownloads) { _, _ in soulseek.applyClientSettings() }
                 .onChange(of: maxQueuedPerPeer) { _, _ in soulseek.applyClientSettings() }
+                .onChange(of: downloadSpeedLimitKBps) { _, _ in soulseek.applyClientSettings() }
+                .onChange(of: autoRetryOnPeerOnline) { _, _ in soulseek.applyClientSettings() }
+                .onChange(of: wishlistAutoSearch) { _, _ in soulseek.applyClientSettings() }
 
                 Section {
-                    Toggle("Share Music Library", isOn: $sharingEnabled)
+                    Toggle("Share Downloaded Files", isOn: $sharingEnabled)
                     LabeledContent("Status") {
                         Text(soulseek.sharingStatusSummary)
                             .foregroundStyle(soulseek.isEffectivelySharing ? .green : .secondary)
@@ -110,74 +123,37 @@ struct SettingsView: View {
                         Stepper(value: $maxConcurrentUploads, in: 1...8) {
                             LabeledContent("Upload Slots", value: "\(maxConcurrentUploads)")
                         }
+                        Picker("Upload Speed Limit", selection: $uploadSpeedLimitKBps) {
+                            ForEach(Self.speedPresetsKBps, id: \.self) { limit in
+                                Text(speedLimitLabel(limit)).tag(limit)
+                            }
+                        }
                         Toggle("Seeding Mode (Keep Alive)", isOn: $seeding)
                     }
                 } header: {
                     Text("Sharing & Privacy")
                 } footer: {
-                    Text("Off by default to protect your iPhone's battery, mobile data, and privacy. Because of iOS sandboxing, enabling this only ever exposes audio files inside Seekios's own Music folder — never Photos, iCloud, or other apps. Note: some Soulseek peers automatically block users who share 0 files.")
+                    Text("Off by default to protect your iPhone's battery, mobile data, and privacy. Because of iOS sandboxing, enabling this only ever exposes files inside Seekios's own app folders — never Photos, iCloud, or other apps.")
                 }
                 .onChange(of: sharingEnabled) { _, _ in soulseek.applyClientSettings() }
                 .onChange(of: shareOnWiFiOnly) { _, _ in soulseek.applyClientSettings() }
                 .onChange(of: maxConcurrentUploads) { _, _ in soulseek.applyClientSettings() }
+                .onChange(of: uploadSpeedLimitKBps) { _, _ in soulseek.applyClientSettings() }
                 .onChange(of: distributedSearch) { _, _ in soulseek.applyClientSettings() }
 
-                Section("Accent Colour") {
-                    AccentPicker()
-                }
-
                 Section {
-                    NavigationLink {
-                        EqualizerView(equalizer: player.equalizer, showDone: false)
-                    } label: {
-                        EqualizerSettingsRow(equalizer: player.equalizer, bitPerfect: player.bitPerfect)
-                    }
-                    Toggle("Bit-Perfect Mode", isOn: $player.bitPerfect)
-                    if player.bitPerfect {
-                        BitPerfectStatus()
-                    }
-                } header: {
-                    Text("Playback")
-                } footer: {
-                    Text("For USB DACs: switches the output to each song's sample rate and skips the EQ and all volume processing. Bluetooth, AirPlay and the built-in speaker can't be bit-perfect.")
-                }
-
-                Section {
-                    Toggle("Look Up Missing Artwork", isOn: $artworkLookup)
-                    Toggle("Fetch Lyrics", isOn: $lyricsLookup)
-                    Toggle("Show Missing Album Songs", isOn: $showMissing)
-                    Toggle("Look Up Tracklists on MusicBrainz", isOn: $musicBrainz)
-                        .disabled(!showMissing)
-                } header: {
-                    Text("Online")
-                } footer: {
-                    Text("Artwork comes from the iTunes Search API when a song has none of its own; lyrics come from LRCLIB. Missing songs come from the Soulseek folder an album was downloaded from, or from MusicBrainz otherwise.")
-                }
-
-                Section {
-                    LabeledContent("Music", value: "Seekios › Music")
-                    LabeledContent("Videos & Files", value: "Seekios › Downloads")
-                    Picker("Downloads Subfolders", selection: folderStructure) {
+                    LabeledContent("Audio Files", value: "Seekios › Music")
+                    LabeledContent("Videos & Other Files", value: "Seekios › Downloads")
+                    Picker("Subfolder Layout", selection: folderStructure) {
                         ForEach(DownloadFolderStructure.allCases) { option in
                             Text(option.label).tag(option)
                         }
                     }
-                    Button {
-                        showDownloadsFolderSheet = true
-                    } label: {
-                        Label("Browse Downloaded Files", systemImage: "folder.badge.magnifyingglass")
-                    }
-                } header: {
-                    Text("App Folders")
-                } footer: {
-                    Text("Audio goes straight to your Library in On My iPhone › Seekios › Music. Videos and other files are saved to On My iPhone › Seekios › Downloads (\((DownloadFolderStructure(rawValue: folderStructureRaw) ?? .album).example)) and are visible in the iOS Files app.")
-                }
-
-                Section {
                     Toggle("Keep Transfers Running in Background", isOn: $backgroundTransfers)
                     Toggle("Show Transfers in Dynamic Island", isOn: $transferActivity)
                     Button {
-                        router.showWiFiTransfer = true
+                        router.tab = .files
+                        Task { @MainActor in router.showWiFiTransfer = true }
                     } label: {
                         HStack {
                             Label("Wi-Fi Transfer", systemImage: "wifi")
@@ -193,36 +169,27 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                 } header: {
-                    Text("Background & Transfer Tools")
+                    Text("App Folders & Background")
                 } footer: {
-                    Text("Plays silent audio when no music is playing so iOS doesn't freeze sideloaded transfers in the background. Lock Screen controls remain intact when music is paused.")
+                    Text("Saved inside On My iPhone › Seekios (\((DownloadFolderStructure(rawValue: folderStructureRaw) ?? .album).example)) and visible in the iOS Files app. Background keep-alive uses silent audio with Mix With Others so your external music apps keep playing normally.")
+                }
+
+                Section("Accent Colour") {
+                    AccentPicker()
                 }
 
                 Section {
-                    LabeledContent("Songs", value: "\(library.tracks.count)")
-                    LabeledContent("Albums", value: "\(library.albums.count)")
-                    if let storage {
-                        LabeledContent("Music Library", value: Formatting.bytes(storage.musicBytes))
-                        if storage.downloadsBytes > 0 {
-                            LabeledContent("Other Downloads", value: Formatting.bytes(storage.downloadsBytes))
-                        }
-                        LabeledContent("Incomplete Partials", value: "\(Formatting.bytes(storage.incompleteBytes)) (\(storage.incompleteCount))")
-                        LabeledContent("Artwork Cache", value: Formatting.bytes(storage.artworkCacheBytes))
+                    LabeledContent("Music Folder", value: "\(Formatting.bytes(files.storage.musicBytes)) (\(files.storage.audioFileCount))")
+                    LabeledContent("Downloads Folder", value: "\(Formatting.bytes(files.storage.downloadsBytes)) (\(files.storage.otherFileCount))")
+                    LabeledContent("Incomplete Partials", value: "\(Formatting.bytes(files.storage.incompleteBytes)) (\(files.storage.incompleteCount))")
+                    Button("Refresh Storage Count") {
+                        files.rescan()
                     }
-                    Button("Rescan Library") { library.rescan() }
                     Button("Clean Orphaned Partial Files") {
-                        Task {
-                            let removed = await soulseek.cleanOrphanedPartials()
-                            cleanupMessage = removed == 0 ? "No orphaned partial files found." : "Removed \(removed) orphaned partial file\(removed == 1 ? "" : "s")."
-                            storage = await soulseek.computeStorageBreakdown()
-                        }
-                    }
-                    Button("Clear Artwork Cache") {
-                        Task {
-                            await ArtworkStore.shared.clearDisk()
-                            library.bumpArtwork()
-                            storage = await soulseek.computeStorageBreakdown()
-                        }
+                        let removed = soulseek.cleanOrphanedPartials()
+                        cleanupMessage = removed == 0
+                            ? "No orphaned partial files found."
+                            : "Removed \(removed) orphaned partial file\(removed == 1 ? "" : "s")."
                     }
                     if let cleanupMessage {
                         Text(cleanupMessage)
@@ -230,7 +197,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 } header: {
-                    Text("Library & Storage")
+                    Text("Storage")
                 }
 
                 Section {
@@ -239,23 +206,12 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
-            .navigationDestination(isPresented: $router.showWiFiTransfer) { WiFiTransferView() }
-            .sheet(isPresented: $showDownloadsFolderSheet) {
-                NavigationStack {
-                    LocalFolderBrowserView(folderURL: soulseek.otherDownloadsDirectory)
-                }
-            }
-            .sheet(isPresented: $showPeersSheet) {
-                PeersManagerSheet()
-            }
             .onAppear {
                 if !didSeedUsername {
                     didSeedUsername = true
                     username = soulseek.username
                 }
-            }
-            .task {
-                storage = await soulseek.computeStorageBreakdown()
+                files.rescan()
             }
         }
     }
@@ -291,42 +247,6 @@ struct SettingsView: View {
         } footer: {
             Text("Logging in with an unused username registers it. There's no password reset, so pick something you'll remember.")
         }
-    }
-}
-
-private struct EqualizerSettingsRow: View {
-    @ObservedObject var equalizer: Equalizer
-    let bitPerfect: Bool
-
-    var body: some View {
-        LabeledContent(
-            "Equalizer",
-            value: bitPerfect ? "Bypassed" : (equalizer.isEnabled ? equalizer.displayName : "Off")
-        )
-    }
-}
-
-struct BitPerfectStatus: View {
-    @EnvironmentObject private var player: Player
-
-    var body: some View {
-        let output = player.output
-        VStack(alignment: .leading, spacing: 4) {
-            LabeledContent("Output", value: output.routeName.isEmpty ? "–" : output.routeName)
-            LabeledContent("Hardware Rate", value: Formatting.sampleRate(output.hardwareRate))
-            if output.fileRate > 0 {
-                LabeledContent("Song Rate", value: Formatting.sampleRate(output.fileRate))
-            }
-            if player.current != nil {
-                if output.isBitPerfect(enabled: true) {
-                    Label("Bit-perfect", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
-                } else if let reason = output.blocker(enabled: true) {
-                    Label(reason, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                }
-            }
-        }
-        .font(.subheadline)
-        .onAppear { player.refreshOutputInfo() }
     }
 }
 

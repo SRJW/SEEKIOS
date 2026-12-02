@@ -22,14 +22,6 @@ struct SoulseekLogEntry: Identifiable, Hashable {
     let text: String
 }
 
-struct StorageBreakdown: Sendable {
-    let musicBytes: UInt64
-    let downloadsBytes: UInt64
-    let incompleteBytes: UInt64
-    let incompleteCount: Int
-    let artworkCacheBytes: UInt64
-}
-
 @MainActor
 final class SoulseekModel: ObservableObject {
     @Published private(set) var connection: ClientState = .disconnected
@@ -40,35 +32,44 @@ final class SoulseekModel: ObservableObject {
     @Published private(set) var isCheckingWishlist = false
     @Published private(set) var favoriteUsers: [String] = []
     @Published private(set) var blockedUsers: [String] = []
+    @Published private(set) var recentBrowsedUsers: [String] = []
     @Published private(set) var userStatuses: [String: UserStatus] = [:]
+    @Published private(set) var userStats: [String: UserStats] = [:]
+    @Published private(set) var userInfos: [String: UserInfo] = [:]
+    @Published private(set) var conversations: [String: [PrivateMessage]] = [:]
+    @Published private(set) var unreadMessagesByUser: [String: Int] = [:]
     @Published private(set) var logLines: [SoulseekLogEntry] = []
     @Published var username: String = UserDefaults.standard.string(forKey: "username") ?? ""
     @Published private(set) var isOnWiFi: Bool = true
 
     let client: SoulseekClient
-    let library: LibraryStore
+    let files: LocalFilesStore
     let transfers: TransfersStore
     let searchStore: SearchStore
     let defaultDownloadsDirectory: URL
     let incompleteDirectory: URL
-    weak var completeness: AlbumCompletenessStore?
-    weak var stats: StatsStore?
 
     private var wishlistTokens: [UInt32: String] = [:]
     private var wishlistCheckTask: Task<Void, Never>?
+    private var wishlistAutoTimerTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var userInitiatedLogout = false
     private var started = false
-    private var coverRequested = Set<String>()
     private var nextLogID = 1
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "seekios.pathmonitor")
+    private let messagesURL = AppDirectories.applicationSupport.appendingPathComponent("private-messages.json")
 
     private let searchHistoryKey = "search_history_v1"
     private let wishlistKey = "wishlist_items_v1"
     private let favoriteUsersKey = "favorite_users_v1"
     private let blockedUsersKey = "blocked_users_v1"
+    private let recentBrowsedKey = "recent_browsed_users_v1"
+
+    var totalUnreadMessages: Int {
+        unreadMessagesByUser.values.reduce(0, +)
+    }
 
     var isEffectivelySharing: Bool {
         AppSettings.sharingEnabled && (!AppSettings.shareOnWiFiOnly || isOnWiFi)
@@ -79,8 +80,8 @@ final class SoulseekModel: ObservableObject {
         if AppSettings.shareOnWiFiOnly && !isOnWiFi {
             return "Paused on Cellular (Wi-Fi Only)"
         }
-        let count = library.tracks.count
-        return "Sharing \(count) song\(count == 1 ? "" : "s")"
+        let count = files.shareCount
+        return "Sharing \(count) file\(count == 1 ? "" : "s")"
     }
 
     var otherDownloadsDirectory: URL { defaultDownloadsDirectory }
@@ -91,20 +92,14 @@ final class SoulseekModel: ObservableObject {
 
     var isLoggedIn: Bool { connection == .loggedIn }
 
-    init(library: LibraryStore) {
-        self.library = library
-        let support = AppDirectories.applicationSupport
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let defaultDir = docs.appendingPathComponent("Downloads", isDirectory: true)
-        let incompleteDir = support.appendingPathComponent("Incomplete", isDirectory: true)
-        self.defaultDownloadsDirectory = defaultDir
-        self.incompleteDirectory = incompleteDir
-        try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: incompleteDir, withIntermediateDirectories: true)
+    init(files: LocalFilesStore) {
+        self.files = files
+        self.defaultDownloadsDirectory = files.downloadsRoot
+        self.incompleteDirectory = files.incompleteRoot
 
         self.transfers = TransfersStore()
         self.searchStore = SearchStore()
-        self.client = SoulseekClient(downloadDirectory: library.root, incompleteDirectory: incompleteDir)
+        self.client = SoulseekClient(downloadDirectory: files.musicRoot, incompleteDirectory: files.incompleteRoot)
 
         searchStore.blockedUsersProvider = { [weak self] in self?.blockedUsers ?? [] }
         searchStore.favoriteUsersProvider = { [weak self] in self?.favoriteUsers ?? [] }
@@ -115,15 +110,17 @@ final class SoulseekModel: ObservableObject {
         transfers.loadHistory(client: client)
         loadSearchHistory()
         loadWishlistAndPeers()
+        loadPrivateMessages()
         startNetworkMonitor()
         applyClientSettings()
 
         client.onEvent = { [weak self] event in self?.handle(event) }
-        library.onSharesChanged = { [weak self] shares in self?.client.updateShares(shares) }
+        files.onSharesChanged = { [weak self] shares in self?.client.updateShares(shares) }
     }
 
     deinit {
         pathMonitor.cancel()
+        wishlistAutoTimerTask?.cancel()
     }
 
     private func startNetworkMonitor() {
@@ -151,8 +148,12 @@ final class SoulseekModel: ObservableObject {
             maxConcurrentUploads: AppSettings.maxConcurrentUploads,
             maxQueuedPerPeer: AppSettings.maxQueuedPerPeer,
             sharingEnabled: effectiveShare,
-            distributedSearchEnabled: effectiveShare && AppSettings.distributedSearchEnabled
+            distributedSearchEnabled: effectiveShare && AppSettings.distributedSearchEnabled,
+            downloadSpeedLimitKBps: AppSettings.downloadSpeedLimitKBps,
+            uploadSpeedLimitKBps: AppSettings.uploadSpeedLimitKBps,
+            autoRetryOnPeerOnline: AppSettings.autoRetryOnPeerOnline
         )
+        scheduleWishlistAutoLoop()
     }
 
     // MARK: - Connection
@@ -160,7 +161,7 @@ final class SoulseekModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
-        library.rescan()
+        files.rescan()
         reconnectIfNeeded()
     }
 
@@ -199,6 +200,8 @@ final class SoulseekModel: ObservableObject {
         reconnectTask = nil
         wishlistCheckTask?.cancel()
         wishlistCheckTask = nil
+        wishlistAutoTimerTask?.cancel()
+        wishlistAutoTimerTask = nil
         isCheckingWishlist = false
         client.disconnect()
     }
@@ -206,7 +209,6 @@ final class SoulseekModel: ObservableObject {
     private func scheduleAutoReconnect(after message: String) {
         guard !userInitiatedLogout, hasCredentials else { return }
         let lower = message.lowercased()
-        // Never auto-reconnect on bad credentials or relogin from another device.
         if lower.contains("wrong password")
             || lower.contains("invalid username")
             || lower.contains("somewhere else")
@@ -229,7 +231,7 @@ final class SoulseekModel: ObservableObject {
         }
     }
 
-    // MARK: - Wishlist & Favorite / Blocked Users
+    // MARK: - Wishlist (Manual + Automatic Server-Interval Polling)
 
     private func loadWishlistAndPeers() {
         if let data = UserDefaults.standard.data(forKey: wishlistKey),
@@ -238,6 +240,7 @@ final class SoulseekModel: ObservableObject {
         }
         favoriteUsers = UserDefaults.standard.stringArray(forKey: favoriteUsersKey) ?? []
         blockedUsers = UserDefaults.standard.stringArray(forKey: blockedUsersKey) ?? []
+        recentBrowsedUsers = UserDefaults.standard.stringArray(forKey: recentBrowsedKey) ?? []
     }
 
     private func saveWishlist() {
@@ -271,15 +274,36 @@ final class SoulseekModel: ObservableObject {
             wishlist.insert(WishlistItem(query: trimmed, lastMatchCount: hits, lastChecked: Date()), at: 0)
         }
         saveWishlist()
+        scheduleWishlistAutoLoop()
     }
 
     func removeWishlistItem(_ item: WishlistItem) {
         wishlist.removeAll { $0.id == item.id }
         saveWishlist()
+        scheduleWishlistAutoLoop()
     }
 
-    /// Sends wishlist queries paced with Soulseek's native WishlistSearch (code 103) so the server
-    /// doesn't throttle or silently drop searches.
+    private func scheduleWishlistAutoLoop() {
+        wishlistAutoTimerTask?.cancel()
+        wishlistAutoTimerTask = nil
+        guard isLoggedIn, AppSettings.wishlistAutoSearch, !wishlist.isEmpty else { return }
+
+        let interval = max(UInt64(wishlistIntervalSeconds), 120)
+        wishlistAutoTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: interval * 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                guard self.isLoggedIn, AppSettings.wishlistAutoSearch, !self.wishlist.isEmpty else { return }
+                self.checkAllWishlist()
+            }
+        }
+    }
+
+    /// Sends wishlist queries paced with Soulseek's native WishlistSearch (code 103).
     func checkAllWishlist() {
         guard isLoggedIn, !wishlist.isEmpty, !isCheckingWishlist else { return }
         isCheckingWishlist = true
@@ -289,7 +313,7 @@ final class SoulseekModel: ObservableObject {
         wishlistCheckTask?.cancel()
         wishlistCheckTask = Task { [weak self] in
             guard let self else { return }
-            let spacingNs: UInt64 = 4_000_000_000  // 4s spacing prevents server flood drops
+            let spacingNs: UInt64 = 4_000_000_000
             for item in items {
                 guard !Task.isCancelled, self.isLoggedIn else { break }
                 if let idx = self.wishlist.firstIndex(where: { $0.id == item.id }) {
@@ -307,6 +331,8 @@ final class SoulseekModel: ObservableObject {
         }
     }
 
+    // MARK: - Users, Profiles & Private Messages
+
     func isFavoriteUser(_ user: String) -> Bool {
         favoriteUsers.contains { $0.caseInsensitiveCompare(user) == .orderedSame }
     }
@@ -315,10 +341,12 @@ final class SoulseekModel: ObservableObject {
         let trimmed = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if let idx = favoriteUsers.firstIndex(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            favoriteUsers.remove(at: idx)
+            let removed = favoriteUsers.remove(at: idx)
+            client.unwatchUser(removed)
         } else {
             favoriteUsers.insert(trimmed, at: 0)
             client.watchUser(trimmed)
+            client.requestUserStats(trimmed)
         }
         UserDefaults.standard.set(favoriteUsers, forKey: favoriteUsersKey)
         searchStore.rebuildResults()
@@ -342,7 +370,113 @@ final class SoulseekModel: ObservableObject {
         searchStore.rebuildResults()
     }
 
-    // MARK: - Search History
+    func recordBrowsedUser(_ username: String) {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        recentBrowsedUsers.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        recentBrowsedUsers.insert(trimmed, at: 0)
+        if recentBrowsedUsers.count > 20 {
+            recentBrowsedUsers = Array(recentBrowsedUsers.prefix(20))
+        }
+        UserDefaults.standard.set(recentBrowsedUsers, forKey: recentBrowsedKey)
+    }
+
+    func requestUserProfile(_ username: String) {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isLoggedIn, !trimmed.isEmpty else { return }
+        client.watchUser(trimmed)
+        client.requestUserInfo(trimmed)
+    }
+
+    func status(for username: String) -> UserStatus? {
+        userStatuses[username.lowercased()]
+    }
+
+    func stats(for username: String) -> UserStats? {
+        userStats[username.lowercased()]
+    }
+
+    func info(for username: String) -> UserInfo? {
+        userInfos[username.lowercased()]
+    }
+
+    func sendPrivateMessage(to username: String, text: String) {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isLoggedIn, !trimmedUser.isEmpty, !trimmedText.isEmpty else { return }
+        client.sendPrivateMessage(to: trimmedUser, message: trimmedText)
+        let msg = PrivateMessage(username: trimmedUser, text: trimmedText, isIncoming: false)
+        appendMessage(msg, markUnread: false)
+    }
+
+    func messages(with username: String) -> [PrivateMessage] {
+        conversations[username.lowercased()] ?? []
+    }
+
+    func unreadCount(for username: String) -> Int {
+        unreadMessagesByUser[username.lowercased()] ?? 0
+    }
+
+    func markConversationRead(_ username: String) {
+        let key = username.lowercased()
+        if unreadMessagesByUser[key] != nil {
+            unreadMessagesByUser.removeValue(forKey: key)
+        }
+    }
+
+    func clearConversation(_ username: String) {
+        let key = username.lowercased()
+        conversations.removeValue(forKey: key)
+        unreadMessagesByUser.removeValue(forKey: key)
+        savePrivateMessages()
+    }
+
+    /// All users we have exchanged private messages with, sorted by most recent message.
+    var chatPartners: [String] {
+        conversations.values
+            .compactMap { list -> (String, Date)? in
+                guard let last = list.last else { return nil }
+                return (last.username, last.timestamp)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+    }
+
+    private func appendMessage(_ msg: PrivateMessage, markUnread: Bool) {
+        let key = msg.username.lowercased()
+        var list = conversations[key] ?? []
+        if let srvID = msg.serverMessageID, list.contains(where: { $0.serverMessageID == srvID }) {
+            return
+        }
+        list.append(msg)
+        if list.count > 200 {
+            list.removeFirst(list.count - 200)
+        }
+        conversations[key] = list
+        if markUnread {
+            unreadMessagesByUser[key, default: 0] += 1
+        }
+        savePrivateMessages()
+    }
+
+    private func loadPrivateMessages() {
+        guard let data = try? Data(contentsOf: messagesURL),
+              let decoded = try? JSONDecoder().decode([String: [PrivateMessage]].self, from: data) else { return }
+        conversations = decoded
+    }
+
+    private func savePrivateMessages() {
+        let snapshot = conversations
+        let target = messagesURL
+        DispatchQueue.global(qos: .utility).async {
+            AppDirectories.ensureParentDirectory(for: target)
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
+    }
+
+    // MARK: - Search History & Search
 
     private func loadSearchHistory() {
         searchHistory = UserDefaults.standard.stringArray(forKey: searchHistoryKey) ?? []
@@ -373,8 +507,6 @@ final class SoulseekModel: ObservableObject {
         saveSearchHistory()
     }
 
-    // MARK: - Search & Lightweight Folder Browsing
-
     func search(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isLoggedIn else { return }
@@ -395,10 +527,24 @@ final class SoulseekModel: ObservableObject {
         }
     }
 
+    /// Generates a clean query to find alternative peers for a queued/failed download (Nicotine+ "Search for More Sources").
+    func findAlternativesQuery(for item: DownloadItem) -> String {
+        let stem = (item.filename as NSString).deletingPathExtension
+        let cleaned = stem
+            .replacingOccurrences(of: #"^\d{1,3}[\s._\-]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: ".", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderHint = item.leafFolder != item.id.username ? item.leafFolder : ""
+        let combined = cleaned.count >= 4 ? cleaned : "\(folderHint) \(cleaned)".trimmingCharacters(in: .whitespacesAndNewlines)
+        return combined.isEmpty ? stem : combined
+    }
+
     /// Lightweight Nicotine+-style browsing:
-    /// - If `folder` is non-empty, asks ONLY `FolderContentsRequest` (code 36) unless full shares are requested.
+    /// - If `folder` is non-empty, asks `FolderContentsRequest` (code 36) unless full shares are already cached.
     /// - If `folder` is empty (user root), asks `SharedFileListRequest` (code 4) and caches it.
     func browseUserFolder(username: String, folder: String, forceRefresh: Bool = false) async -> RemoteDirectoryIndex {
+        recordBrowsedUser(username)
         if !forceRefresh, searchStore.hasFullShareList(for: username) {
             return await searchStore.directoryIndex(for: username)
         }
@@ -413,7 +559,6 @@ final class SoulseekModel: ObservableObject {
                 searchStore.mergeIntoCache(username: username, newFiles: folderFiles)
                 return await searchStore.directoryIndex(for: username)
             }
-            // Fallback to full share list only if the peer ignored FolderContentsRequest and we have nothing yet.
             if !searchStore.knownFiles(for: username).isEmpty && !forceRefresh {
                 return await searchStore.directoryIndex(for: username)
             }
@@ -431,84 +576,18 @@ final class SoulseekModel: ObservableObject {
         return await searchStore.directoryIndex(for: username)
     }
 
-    func findTrack(artist: String, title: String) {
-        guard isLoggedIn else {
-            searchStore.beginTrackSearch(title: title, token: nil)
-            return
-        }
-        let query = ResultFilters.terms("\(artist) \(title)").joined(separator: " ")
-        let token = client.search(query)
-        searchStore.beginTrackSearch(title: title, token: token)
-    }
-
-    func stopTrackSearch() {
-        searchStore.stopTrackSearch()
-    }
-
     // MARK: - Downloads & Uploads
 
     func download(_ file: SharedFile, from username: String, knownImages: [SharedFile] = []) {
         client.download(username: username, file: file)
-        if LibraryStore.audioExtensions.contains(file.fileExtension) {
-            fetchCover(username: username, folder: file.folder, knownImages: knownImages)
-        }
     }
 
     func downloadFolder(_ folder: FolderResult) {
         folder.files.forEach { client.download(username: folder.username, file: $0) }
-        if folder.isAudioFolder {
-            fetchCover(username: folder.username, folder: folder.folder, knownImages: folder.images)
-        }
     }
 
     func downloadFiles(_ files: [SharedFile], from username: String) {
         files.forEach { client.download(username: username, file: $0) }
-        let audioFolders = Set(files.filter { LibraryStore.audioExtensions.contains($0.fileExtension) }.map(\.folder))
-        let knownByFolder = Dictionary(grouping: files.filter { LibraryStore.imageExtensions.contains($0.fileExtension) }, by: \.folder)
-        for folder in audioFolders {
-            fetchCover(username: username, folder: folder, knownImages: knownByFolder[folder] ?? [])
-        }
-    }
-
-    /// Uses lightweight `FolderContentsRequest` (code 36) ONLY — never triggers a massive full share list transfer.
-    private func fetchCover(username: String, folder: String, knownImages: [SharedFile]) {
-        guard !folder.isEmpty else { return }
-        let key = username + "|" + folder
-        guard !coverRequested.contains(key) else { return }
-        coverRequested.insert(key)
-
-        client.browseFolder(username: username, folder: folder) { [weak self] files in
-            guard let self else { return }
-            if let files, !files.isEmpty {
-                self.searchStore.mergeIntoCache(username: username, newFiles: files)
-                self.completeness?.recordListing(username: username, remoteFolder: folder, files: files)
-            }
-            let images = (files ?? []).filter { $0.folder == folder && LibraryStore.imageExtensions.contains($0.fileExtension) }
-            if let best = Self.bestCover(images.isEmpty ? knownImages : images) {
-                self.client.download(username: username, file: best)
-            }
-            for lyrics in (files ?? []) where lyrics.folder == folder && lyrics.fileExtension == "lrc" && lyrics.size < 512_000 {
-                self.client.download(username: username, file: lyrics)
-            }
-        }
-    }
-
-    func downloadMissing(_ file: SharedFile, from username: String, into album: Album) {
-        client.download(username: username, file: file, folderName: album.folder.lastPathComponent)
-    }
-
-    static func bestCover(_ images: [SharedFile]) -> SharedFile? {
-        let usable = images.filter { $0.size > 0 && $0.size < 15_000_000 }
-        let preferred = ["cover", "folder", "front", "album", "artwork"]
-        for name in preferred {
-            if let match = usable.first(where: { ($0.filename as NSString).deletingPathExtension.lowercased() == name }) {
-                return match
-            }
-        }
-        for name in preferred {
-            if let match = usable.first(where: { $0.filename.lowercased().contains(name) }) { return match }
-        }
-        return usable.count <= 3 ? usable.max { $0.size < $1.size } : nil
     }
 
     func pause(_ item: DownloadItem) {
@@ -585,75 +664,19 @@ final class SoulseekModel: ObservableObject {
         transfers.clearFinishedUploads()
     }
 
-    func libraryTracks(for ids: Set<DownloadID>) -> [Track] {
-        transfers.downloads.compactMap { item -> Track? in
-            guard ids.contains(item.id) else { return nil }
-            if let libURL = item.libraryURL, let track = library.track(at: libURL) { return track }
-            if case let .completed(url) = item.state { return library.track(at: url) }
-            return nil
-        }
-    }
-
     func cancelAll(from username: String) {
         remove(Set(transfers.downloads.filter { $0.id.username == username }.map(\.id)), deletePartial: true)
     }
 
-    // MARK: - Storage Inspection & Orphan Partial Cleanup
+    // MARK: - Orphan Partial Cleanup
 
-    func computeStorageBreakdown() async -> StorageBreakdown {
-        let musicRoot = library.root
-        let downloadsRoot = otherDownloadsDirectory
-        let incompleteRoot = incompleteDirectory
-        let artworkRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Artwork", isDirectory: true)
-
-        return await Task.detached(priority: .utility) {
-            func dirStats(_ url: URL) -> (UInt64, Int) {
-                var total: UInt64 = 0
-                var count = 0
-                let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
-                guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) else {
-                    return (0, 0)
-                }
-                for case let fileURL as URL in enumerator {
-                    guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)), vals.isRegularFile == true else { continue }
-                    total += UInt64(max(0, vals.fileSize ?? 0))
-                    count += 1
-                }
-                return (total, count)
-            }
-            let music = dirStats(musicRoot).0
-            let downloads = downloadsRoot.canonicalPath == musicRoot.canonicalPath ? 0 : dirStats(downloadsRoot).0
-            let incomplete = dirStats(incompleteRoot)
-            let artwork = dirStats(artworkRoot).0
-            return StorageBreakdown(
-                musicBytes: music,
-                downloadsBytes: downloads,
-                incompleteBytes: incomplete.0,
-                incompleteCount: incomplete.1,
-                artworkCacheBytes: artwork
-            )
-        }.value
-    }
-
-    func cleanOrphanedPartials() async -> Int {
+    func cleanOrphanedPartials() -> Int {
         let activeHashes = Set(
             transfers.downloads
                 .filter { !$0.isCompleted }
                 .map { MD5.hex($0.id.username + "\n" + $0.id.path) + ".part" }
         )
-        let incompleteRoot = incompleteDirectory
-        return await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            guard let files = try? fm.contentsOfDirectory(at: incompleteRoot, includingPropertiesForKeys: nil) else { return 0 }
-            var removed = 0
-            for file in files where file.pathExtension == "part" {
-                if !activeHashes.contains(file.lastPathComponent) {
-                    if (try? fm.removeItem(at: file)) != nil { removed += 1 }
-                }
-            }
-            return removed
-        }.value
+        return files.clearOrphanPartials(activePartialNames: activeHashes)
     }
 
     // MARK: - Background File Relocation (off MainActor)
@@ -670,7 +693,7 @@ final class SoulseekModel: ObservableObject {
         remotePath: String,
         structure: DownloadFolderStructure,
         targetBase: URL,
-        libraryRoot: URL
+        stagingRoot: URL
     ) -> URL {
         let fm = FileManager.default
         let shared = SharedFile(path: remotePath, size: 0)
@@ -699,7 +722,7 @@ final class SoulseekModel: ObservableObject {
         do {
             try fm.moveItem(at: fileURL, to: destinationURL)
             let parentDir = fileURL.deletingLastPathComponent()
-            if parentDir.canonicalPath != libraryRoot.canonicalPath,
+            if parentDir.canonicalPath != stagingRoot.canonicalPath,
                let contents = try? fm.contentsOfDirectory(atPath: parentDir.path),
                contents.isEmpty {
                 try? fm.removeItem(at: parentDir)
@@ -720,8 +743,11 @@ final class SoulseekModel: ObservableObject {
                 reconnectAttempt = 0
                 reconnectTask?.cancel()
                 reconnectTask = nil
-                for user in favoriteUsers { client.watchUser(user) }
-                // Automatically resume downloads that were interrupted by a transient server disconnect.
+                for user in favoriteUsers {
+                    client.watchUser(user)
+                    client.requestUserStats(user)
+                }
+                scheduleWishlistAutoLoop()
                 let disconnectedIDs = Set(transfers.downloads.compactMap { item -> DownloadID? in
                     if case let .failed(reason) = item.state, reason == "Disconnected" {
                         return item.id
@@ -741,9 +767,21 @@ final class SoulseekModel: ObservableObject {
 
         case let .wishlistInterval(seconds):
             wishlistIntervalSeconds = max(seconds, 60)
+            scheduleWishlistAutoLoop()
 
         case let .userStatus(username, status):
             userStatuses[username.lowercased()] = status
+
+        case let .userStats(stats):
+            userStats[stats.username.lowercased()] = stats
+
+        case let .userInfo(info):
+            userInfos[info.username.lowercased()] = info
+
+        case let .privateMessage(pm):
+            if !isBlockedUser(pm.username) {
+                appendMessage(pm, markUnread: true)
+            }
 
         case let .searchResponse(response):
             if let wishQuery = wishlistTokens[response.token] {
@@ -759,63 +797,36 @@ final class SoulseekModel: ObservableObject {
 
         case let .download(update):
             let ext = SharedFile(path: update.id.path, size: 0).fileExtension.lowercased()
-            let isAudio = LibraryStore.audioExtensions.contains(ext)
-            let isSidecar = LibraryStore.sidecarExtensions.contains(ext)
+            let isAudio = LocalFilesStore.audioExtensions.contains(ext)
 
             if case let .completed(url) = update.state {
-                let wasCompleted = transfers.item(for: update.id)?.isCompleted ?? false
-                if !wasCompleted { stats?.recordDownload(bytes: update.size, from: update.id.username) }
-
-                if !(isAudio || isSidecar) {
-                    let targetBase = defaultDownloadsDirectory
-                    let structure = AppSettings.downloadFolderStructure
-                    let libRoot = library.root
-                    Task { [weak self] in
-                        let finalURL = await Task.detached(priority: .userInitiated) {
-                            Self.relocateCompletedFile(
-                                fileURL: url,
-                                username: update.id.username,
-                                remotePath: update.id.path,
-                                structure: structure,
-                                targetBase: targetBase,
-                                libraryRoot: libRoot
-                            )
-                        }.value
-                        guard let self else { return }
-                        self.transfers.applyDownloadUpdate(update, finalState: .completed(finalURL), libraryURL: nil)
-                        self.handleCompletedSideEffects(ext: ext, isAudio: false)
-                    }
-                } else {
-                    transfers.applyDownloadUpdate(update, finalState: .completed(url), libraryURL: url)
-                    handleCompletedSideEffects(ext: ext, isAudio: isAudio)
+                let targetBase = isAudio ? files.musicRoot : files.downloadsRoot
+                let structure = AppSettings.downloadFolderStructure
+                let stagingRoot = files.musicRoot
+                Task { [weak self] in
+                    let finalURL = await Task.detached(priority: .userInitiated) {
+                        Self.relocateCompletedFile(
+                            fileURL: url,
+                            username: update.id.username,
+                            remotePath: update.id.path,
+                            structure: structure,
+                            targetBase: targetBase,
+                            stagingRoot: stagingRoot
+                        )
+                    }.value
+                    guard let self else { return }
+                    self.transfers.applyDownloadUpdate(update, finalState: .completed(finalURL), libraryURL: nil)
+                    self.files.rescan()
                 }
             } else {
                 transfers.applyDownloadUpdate(update, finalState: update.state)
             }
 
         case let .upload(update):
-            if update.state == .completed,
-               transfers.uploads.first(where: { $0.id == update.id })?.state != .completed {
-                stats?.recordUpload(bytes: update.size, to: update.id.username)
-            }
             transfers.applyUploadUpdate(update)
 
         case let .log(line):
             appendLog(line)
-        }
-    }
-
-    private func handleCompletedSideEffects(ext: String, isAudio: Bool) {
-        if ext == "lrc" {
-            // Sidecar lyrics
-        } else if LibraryStore.imageExtensions.contains(ext) {
-            let library = self.library
-            Task {
-                await ArtworkStore.shared.invalidateFolders()
-                library.bumpArtwork()
-            }
-        } else if isAudio {
-            library.rescan()
         }
     }
 

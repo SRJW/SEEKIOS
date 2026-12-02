@@ -1,141 +1,89 @@
 import Foundation
 import SwiftUI
-import UniformTypeIdentifiers
 
 enum AppTab: String, Hashable {
-    case library, search, downloads, settings
+    case search, transfers, users, files, settings
 }
 
-/// Whose cover a picked image replaces.
-enum ArtworkTarget: Identifiable {
-    case album(Album)
-    case track(Track)
+enum UsersSection: String, CaseIterable, Identifiable {
+    case browse = "Browse"
+    case buddies = "Users"
+    case messages = "Messages"
 
-    var id: String { source.key }
-
-    var source: ArtworkSource {
-        switch self {
-        case let .album(album): return .album(album)
-        case let .track(track): return .track(track)
-        }
-    }
-
-    var title: String {
-        switch self {
-        case let .album(album): return album.title
-        case let .track(track): return track.title
-        }
-    }
+    var id: String { rawValue }
 }
 
-/// What the shared file picker is choosing.
-enum ImportKind {
-    case music
-    case playlist
-    case lyrics(Track)
-    case artwork(ArtworkTarget)
-
-    var types: [UTType] {
-        switch self {
-        case .music: return LibraryStore.importableTypes
-        case .playlist: return [.m3uPlaylist, UTType(filenameExtension: "m3u8"), UTType(filenameExtension: "m3u")].compactMap { $0 }
-        case .lyrics: return [UTType(filenameExtension: "lrc"), .plainText, .text].compactMap { $0 }
-        case .artwork: return [.image]
-        }
-    }
-
-    var allowsMultiple: Bool {
-        if case .music = self { return true }
-        return false
-    }
-}
-
-struct PlaylistRequest: Identifiable {
-    let id = UUID()
-    let tracks: [Track]
-}
-
-/// App-wide navigation and the pickers/sheets any screen can ask for (context menus can't
-/// present things themselves). Also handles colon3:// and seekios:// links from Dynamic Island,
-/// Shortcuts and Back Tap.
+/// App-wide navigation across the 5 Nicotine+-style tabs and deep links (`seekios://`, `colon3://`).
 @MainActor
 final class AppRouter: ObservableObject {
     @Published var tab: AppTab {
         didSet { UserDefaults.standard.set(tab.rawValue, forKey: "selectedTab") }
     }
-    @Published var showPlayer = false
+    @Published var usersSection: UsersSection = .browse
     @Published var showWiFiTransfer = false
-    @Published var playlistRequest: PlaylistRequest?
-    @Published var showImporter = false
-    @Published private(set) var importKind: ImportKind = .music
-    @Published private(set) var photoTarget: ArtworkTarget?
-    @Published var showPhotoPicker = false
     @Published var message: String?
-    /// Bumped when local lyrics change so the lyrics view reloads.
-    @Published private(set) var lyricsRevision = 0
     @Published var pendingSearch: String?
+    @Published var pendingBrowseUsername: String?
+    @Published var pendingChatUsername: String?
 
     init() {
-        tab = UserDefaults.standard.string(forKey: "selectedTab").flatMap(AppTab.init(rawValue:)) ?? .library
-    }
-
-    func importMusic() { presentImporter(.music) }
-    func importPlaylist() { presentImporter(.playlist) }
-    func importLyrics(for track: Track) { presentImporter(.lyrics(track)) }
-    func importArtworkFile(for target: ArtworkTarget) { presentImporter(.artwork(target)) }
-    func pickArtworkPhoto(for target: ArtworkTarget) {
-        photoTarget = target
-        showPhotoPicker = true
-    }
-    func addToPlaylist(_ tracks: [Track]) {
-        guard !tracks.isEmpty else { return }
-        playlistRequest = PlaylistRequest(tracks: tracks)
+        let stored = UserDefaults.standard.string(forKey: "selectedTab")
+        if stored == "downloads" {
+            tab = .transfers
+        } else {
+            tab = stored.flatMap(AppTab.init(rawValue:)) ?? .search
+        }
     }
 
     func openSearch(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        showPlayer = false
         tab = .search
         pendingSearch = trimmed
     }
 
-    func lyricsChanged() { lyricsRevision += 1 }
-
-    private func presentImporter(_ kind: ImportKind) {
-        guard !showImporter else { return }
-        importKind = kind
-        showImporter = true
+    func browseUser(_ username: String) {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        usersSection = .browse
+        tab = .users
+        pendingBrowseUsername = trimmed
     }
 
-    /// colon3:// or seekios:// links (player, downloads, library, search?q=…, settings, wifi)
+    func openChat(with username: String) {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        usersSection = .messages
+        tab = .users
+        pendingChatUsername = trimmed
+    }
+
+    /// Handles `colon3://` and `seekios://` links from Dynamic Island, Shortcuts, and Back Tap.
     func handle(_ url: URL) {
         let hostTarget = url.host?.lowercased() ?? ""
         let pathTarget = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
         let route = hostTarget.isEmpty ? pathTarget : hostTarget
 
         switch route {
-        case "player", "nowplaying":
-            showPlayer = true
         case "downloads", "transfers":
-            showPlayer = false
-            tab = .downloads
-        case "library":
-            showPlayer = false
-            tab = .library
+            tab = .transfers
         case "search":
-            showPlayer = false
             tab = .search
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "q" })?.value
             if let query, !query.isEmpty { pendingSearch = query }
+        case "users", "browse":
+            tab = .users
+            let user = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "u" || $0.name == "user" })?.value
+            if let user, !user.isEmpty { browseUser(user) }
+        case "files", "library":
+            tab = .files
         case "settings":
-            showPlayer = false
             tab = .settings
         case "wifi", "transfer":
-            showPlayer = false
-            let needsTabSwitch = tab != .settings
-            tab = .settings
+            let needsTabSwitch = tab != .files
+            tab = .files
             if needsTabSwitch {
                 Task { @MainActor in self.showWiFiTransfer = true }
             } else {

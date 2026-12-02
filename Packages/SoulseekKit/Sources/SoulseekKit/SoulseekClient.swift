@@ -91,6 +91,9 @@ public enum ClientEvent: Sendable {
     case listeningPort(UInt16)
     case wishlistInterval(UInt32)
     case userStatus(username: String, status: UserStatus)
+    case userStats(UserStats)
+    case userInfo(UserInfo)
+    case privateMessage(PrivateMessage)
     case searchResponse(SearchResponse)
     case download(DownloadUpdate)
     case upload(UploadUpdate)
@@ -124,6 +127,9 @@ public final class SoulseekClient: @unchecked Sendable {
     private var maxQueuedPerPeer = 10
     private var sharingEnabled = false
     private var distributedSearchEnabled = false
+    private var downloadSpeedLimitKBps = 0
+    private var uploadSpeedLimitKBps = 0
+    private var autoRetryOnPeerOnline = true
 
     // Peer & address management
     private var peers: [String: PeerLink] = [:]
@@ -190,7 +196,10 @@ public final class SoulseekClient: @unchecked Sendable {
         maxConcurrentUploads: Int,
         maxQueuedPerPeer: Int,
         sharingEnabled: Bool = false,
-        distributedSearchEnabled: Bool
+        distributedSearchEnabled: Bool,
+        downloadSpeedLimitKBps: Int = 0,
+        uploadSpeedLimitKBps: Int = 0,
+        autoRetryOnPeerOnline: Bool = true
     ) {
         queue.async {
             let wasSharing = self.sharingEnabled
@@ -199,6 +208,9 @@ public final class SoulseekClient: @unchecked Sendable {
             self.maxQueuedPerPeer = max(1, min(maxQueuedPerPeer, 50))
             self.sharingEnabled = sharingEnabled
             self.distributedSearchEnabled = sharingEnabled && distributedSearchEnabled
+            self.downloadSpeedLimitKBps = max(0, downloadSpeedLimitKBps)
+            self.uploadSpeedLimitKBps = max(0, uploadSpeedLimitKBps)
+            self.autoRetryOnPeerOnline = autoRetryOnPeerOnline
 
             if !self.distributedSearchEnabled {
                 self.closeDistributedParent()
@@ -273,10 +285,51 @@ public final class SoulseekClient: @unchecked Sendable {
         }
     }
 
+    public func unwatchUser(_ username: String) {
+        queue.async {
+            guard !username.isEmpty else { return }
+            self.watchedUsers.remove(username)
+            if self.isLoggedIn {
+                self.sendServer(.unwatchUser(username: username))
+            }
+        }
+    }
+
     public func requestUserStatus(_ username: String) {
         queue.async {
             guard self.isLoggedIn, !username.isEmpty else { return }
             self.sendServer(.getUserStatus(username: username))
+        }
+    }
+
+    public func requestUserStats(_ username: String) {
+        queue.async {
+            guard self.isLoggedIn, !username.isEmpty else { return }
+            self.sendServer(.getUserStats(username: username))
+        }
+    }
+
+    public func requestUserInfo(_ username: String) {
+        queue.async {
+            guard self.isLoggedIn, !username.isEmpty else { return }
+            self.sendServer(.getUserStats(username: username))
+            self.sendToPeer(username, [.userInfoRequest])
+        }
+    }
+
+    public func sendPrivateMessage(to username: String, message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !username.isEmpty, !trimmed.isEmpty else { return }
+        queue.async {
+            guard self.isLoggedIn else { return }
+            self.sendServer(.messageUser(username: username, message: trimmed))
+        }
+    }
+
+    public func acknowledgePrivateMessage(id: UInt32) {
+        queue.async {
+            guard self.isLoggedIn else { return }
+            self.sendServer(.messageAcked(id: id))
         }
     }
 
@@ -671,7 +724,7 @@ public final class SoulseekClient: @unchecked Sendable {
                 }
                 if !leftover.isEmpty { handleFileData(link, leftover) }
                 if !link.isClosed {
-                    receive(on: connection, onData: { [weak self, weak link] data in
+                    receive(on: connection, throttled: true, onData: { [weak self, weak link] data in
                         guard let self, let link else { return }
                         self.handleFileData(link, data)
                     }, onClose: { [weak self, weak link] error in
@@ -932,8 +985,24 @@ public final class SoulseekClient: @unchecked Sendable {
                 sendServer(.cantConnectToPeer(token: token, username: username))
             }
 
+        case let .privateMessage(id, timestamp, username, message, _):
+            // Acknowledge immediately so the Soulseek server does not redeliver the PM on next login.
+            sendServer(.messageAcked(id: id))
+            let pm = PrivateMessage(
+                id: "srv-\(id)",
+                serverMessageID: id,
+                timestamp: Date(timeIntervalSince1970: TimeInterval(timestamp)),
+                username: username,
+                text: message,
+                isIncoming: true
+            )
+            emit(.privateMessage(pm))
+
         case .serverPing:
             break
+
+        case let .userStats(stats):
+            emit(.userStats(stats))
 
         case let .embeddedMessage(distribCode, payload):
             if sharingEnabled, distributedSearchEnabled,
@@ -971,7 +1040,7 @@ public final class SoulseekClient: @unchecked Sendable {
         emit(.userStatus(username: username, status: status))
 
         // Nicotine+-style: when a peer transitions back online, immediately re-queue failed downloads from them.
-        if status == .online, previous != .online {
+        if autoRetryOnPeerOnline, status == .online, previous != .online {
             var requeued = 0
             for (id, record) in downloads where id.username == username {
                 if case .failed = record.state {
@@ -1472,7 +1541,16 @@ public final class SoulseekClient: @unchecked Sendable {
             let files = Self.flattenSharedFolders(folders)
             finishShareListBrowse(usernameKey: username.lowercased(), files: files)
 
-        case .userInfoResponse, .unknown:
+        case let .userInfoResponse(description, totalUploads, queueSize, slotsFree):
+            emit(.userInfo(UserInfo(
+                username: username,
+                description: description,
+                totalUploads: totalUploads,
+                queueSize: queueSize,
+                slotsFree: slotsFree
+            )))
+
+        case .unknown:
             break
         }
     }
@@ -1619,7 +1697,7 @@ public final class SoulseekClient: @unchecked Sendable {
                 becameReady = true
                 connection.send(content: PeerInitMessage.pierceFirewall(token: token).frame,
                                 completion: .contentProcessed { _ in })
-                self.receive(on: connection, onData: { [weak self, weak link] data in
+                self.receive(on: connection, throttled: true, onData: { [weak self, weak link] data in
                     guard let self, let link else { return }
                     self.handleFileData(link, data)
                 }, onClose: { [weak self, weak link] error in
@@ -2020,10 +2098,18 @@ public final class SoulseekClient: @unchecked Sendable {
 
     private func sendNextUploadChunk(_ link: FileLink, token: UInt32) {
         guard !link.isClosed, let handle = link.handle else { return }
+        let chunkLimit: Int
+        if uploadSpeedLimitKBps > 0 {
+            let activeCount = max(1, activeUploads.count)
+            let perStreamBytes = (uploadSpeedLimitKBps * 1024) / activeCount
+            chunkLimit = max(4 * 1024, min(64 * 1024, perStreamBytes / 4))
+        } else {
+            chunkLimit = 256 * 1024
+        }
         let chunk: Data
         do {
             chunk = try autoreleasepool {
-                try handle.read(upToCount: 256 * 1024) ?? Data()
+                try handle.read(upToCount: chunkLimit) ?? Data()
             }
         } catch {
             closeFile(link, reason: nil)
@@ -2069,7 +2155,17 @@ public final class SoulseekClient: @unchecked Sendable {
                         speed: link.ewmaSpeed
                     )
                 }
-                self.sendNextUploadChunk(link, token: token)
+                if self.uploadSpeedLimitKBps > 0 {
+                    let activeCount = max(1, self.activeUploads.count)
+                    let bytesPerSec = Double(self.uploadSpeedLimitKBps * 1024) / Double(activeCount)
+                    let delay = min(1.0, max(0.01, Double(chunk.count) / max(1024, bytesPerSec)))
+                    self.queue.asyncAfter(deadline: .now() + delay) { [weak self, weak link] in
+                        guard let self, let link, !link.isClosed else { return }
+                        self.sendNextUploadChunk(link, token: token)
+                    }
+                } else {
+                    self.sendNextUploadChunk(link, token: token)
+                }
             }
         })
     }
@@ -2114,14 +2210,44 @@ public final class SoulseekClient: @unchecked Sendable {
         UInt32.random(in: 1..<UInt32.max)
     }
 
-    private func receive(on connection: NWConnection, onData: @escaping (Data) -> Void, onClose: @escaping (NWError?) -> Void) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
+    private func receive(
+        on connection: NWConnection,
+        throttled: Bool = false,
+        onData: @escaping (Data) -> Void,
+        onClose: @escaping (NWError?) -> Void
+    ) {
+        let maxLen: Int
+        if throttled, downloadSpeedLimitKBps > 0 {
+            let activeDown = max(1, fileLinks.values.filter {
+                if case .downloading = $0.role { return true }
+                return false
+            }.count)
+            let perStreamBytes = (downloadSpeedLimitKBps * 1024) / activeDown
+            maxLen = max(4 * 1024, min(64 * 1024, perStreamBytes / 4))
+        } else {
+            maxLen = 256 * 1024
+        }
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: maxLen) { [weak self] data, _, isComplete, error in
             if let data, !data.isEmpty { onData(data) }
             if isComplete || error != nil {
                 onClose(error)
                 return
             }
-            self?.receive(on: connection, onData: onData, onClose: onClose)
+            guard let self else { return }
+            if throttled, self.downloadSpeedLimitKBps > 0, let data, !data.isEmpty {
+                let activeDown = max(1, self.fileLinks.values.filter {
+                    if case .downloading = $0.role { return true }
+                    return false
+                }.count)
+                let bytesPerSec = Double(self.downloadSpeedLimitKBps * 1024) / Double(activeDown)
+                let delay = min(1.0, max(0.005, Double(data.count) / max(1024, bytesPerSec)))
+                self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.receive(on: connection, throttled: throttled, onData: onData, onClose: onClose)
+                }
+            } else {
+                self.receive(on: connection, throttled: throttled, onData: onData, onClose: onClose)
+            }
         }
     }
 

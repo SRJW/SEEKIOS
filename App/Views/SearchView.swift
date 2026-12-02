@@ -10,7 +10,7 @@ private enum SearchViewMode: String, CaseIterable, Identifiable {
 struct SearchView: View {
     @EnvironmentObject private var soulseek: SoulseekModel
     @EnvironmentObject private var searchStore: SearchStore
-    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var files: LocalFilesStore
     @EnvironmentObject private var router: AppRouter
 
     @State private var path = NavigationPath()
@@ -354,7 +354,7 @@ struct SearchView: View {
                                 FolderRow(
                                     folder: folder,
                                     isFavorite: soulseek.isFavoriteUser(folder.username),
-                                    inLibrary: library.ownsFolder(named: folder.name)
+                                    inLibrary: files.ownsFolder(named: folder.name)
                                 )
                             }
                             .contextMenu {
@@ -374,6 +374,11 @@ struct SearchView: View {
                                     path.append(BrowseTarget(username: folder.username, folder: ""))
                                 } label: {
                                     Label("Browse All User Files (\(folder.username))", systemImage: "externaldrive.fill.badge.person.crop")
+                                }
+                                Button {
+                                    router.openChat(with: folder.username)
+                                } label: {
+                                    Label("Message \(folder.username)", systemImage: "bubble.left")
                                 }
                                 Button {
                                     soulseek.downloadFolder(folder)
@@ -404,7 +409,7 @@ struct SearchView: View {
                                 showUserBadge: true,
                                 slotFree: entry.slotFree,
                                 speed: entry.speed,
-                                inLibrary: library.ownsFile(named: entry.file.filename),
+                                inLibrary: files.ownsFile(named: entry.file.filename),
                                 onBrowseFolder: { target in path.append(target) }
                             )
                         }
@@ -588,18 +593,12 @@ struct FolderRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            if folder.isAudioFolder && !folder.coverQuery.isEmpty {
-                ArtworkView(source: .remote(folder.coverQuery), size: 60, cornerRadius: 6)
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.14))
-                    Image(systemName: iconForFolder)
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(width: 60, height: 60)
-            }
+            FolderIconCard(
+                label: folder.name,
+                extensionHint: folder.primaryExtension,
+                size: 56,
+                cornerRadius: 9
+            )
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(folder.name)
@@ -650,14 +649,6 @@ struct FolderRow: View {
         }
         .padding(.vertical, 2)
     }
-
-    private var iconForFolder: String {
-        if !folder.extensions.isDisjoint(with: ResultFilters.videoSet) { return "film" }
-        if !folder.extensions.isDisjoint(with: ResultFilters.archiveSet) { return "doc.zipper" }
-        if !folder.extensions.isDisjoint(with: ResultFilters.documentSet) { return "book" }
-        if !folder.extensions.isDisjoint(with: ResultFilters.imageSet) { return "photo" }
-        return "folder.fill"
-    }
 }
 
 struct FolderDetailView: View {
@@ -665,7 +656,7 @@ struct FolderDetailView: View {
     let onBrowse: (BrowseTarget) -> Void
     @EnvironmentObject private var soulseek: SoulseekModel
     @EnvironmentObject private var searchStore: SearchStore
-    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var files: LocalFilesStore
     @State private var fileFilter = ""
     @State private var directoryIndex: RemoteDirectoryIndex = .empty
     @State private var isLoadingFullFolder = false
@@ -683,15 +674,12 @@ struct FolderDetailView: View {
             List {
                 Section {
                     HStack(spacing: 16) {
-                        if folder.isAudioFolder && !folder.coverQuery.isEmpty {
-                            ArtworkView(source: .remote(folder.coverQuery), size: 110, cornerRadius: 10)
-                        } else {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.14))
-                                Image(systemName: "folder.fill").font(.largeTitle).foregroundStyle(.tint)
-                            }
-                            .frame(width: 90, height: 90)
-                        }
+                        FolderIconCard(
+                            label: folder.name,
+                            extensionHint: folder.primaryExtension,
+                            size: 88,
+                            cornerRadius: 12
+                        )
                         VStack(alignment: .leading, spacing: 4) {
                             Text(folder.name).font(.headline)
                             Text(folder.formatSummary).font(.subheadline).foregroundStyle(.secondary)
@@ -823,7 +811,7 @@ struct FolderDetailView: View {
                             file: file,
                             username: folder.username,
                             folderImages: folder.images,
-                            inLibrary: library.ownsFile(named: file.filename),
+                            inLibrary: files.ownsFile(named: file.filename),
                             onBrowseFolder: onBrowse
                         )
                     }
@@ -846,12 +834,13 @@ struct FolderDetailView: View {
 }
 
 /// Fast O(1) indexed remote directory browser with in-place path navigation (no infinite NavigationStack push),
-/// recursive folder downloads, and multi-file selection.
+/// recursive folder downloads, user profile stats, and multi-file selection.
 struct RemoteFolderBrowserView: View {
     let target: BrowseTarget
     @EnvironmentObject private var soulseek: SoulseekModel
     @EnvironmentObject private var searchStore: SearchStore
-    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var files: LocalFilesStore
+    @EnvironmentObject private var router: AppRouter
 
     @State private var currentPath: String
     @State private var directoryIndex: RemoteDirectoryIndex = .empty
@@ -1078,7 +1067,7 @@ struct RemoteFolderBrowserView: View {
                                 file: file,
                                 username: target.username,
                                 folderImages: [],
-                                inLibrary: library.ownsFile(named: file.filename),
+                                inLibrary: files.ownsFile(named: file.filename),
                                 onBrowseFolder: { next in navigate(to: next.folder) }
                             )
                         }
@@ -1116,6 +1105,11 @@ struct RemoteFolderBrowserView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    router.openChat(with: target.username)
+                } label: {
+                    Image(systemName: "bubble.left")
+                }
                 Button {
                     soulseek.toggleFavoriteUser(target.username)
                 } label: {

@@ -8,39 +8,34 @@ struct ContentView: View {
     @AppStorage(AccentPalette.storageKey) private var accentHex = AccentPalette.defaultHex
 
     @State private var activeDownloadCount = 0
-    @State private var hasCurrentTrack = false
+    @State private var unreadMessagesCount = 0
 
     var body: some View {
         TabView(selection: $router.tab) {
-            Tab("Library", systemImage: "music.note.house", value: AppTab.library) {
-                LibraryView().modifier(FallbackMiniPlayer(open: openPlayer))
-            }
             Tab("Search", systemImage: "magnifyingglass", value: AppTab.search) {
-                SearchView().modifier(FallbackMiniPlayer(open: openPlayer))
+                SearchView()
             }
-            Tab("Downloads", systemImage: "arrow.down.circle", value: AppTab.downloads) {
-                DownloadsView().modifier(FallbackMiniPlayer(open: openPlayer))
+            Tab("Transfers", systemImage: "arrow.down.circle", value: AppTab.transfers) {
+                DownloadsView()
             }
             .badge(activeDownloadCount)
+            Tab("Users", systemImage: "person.2", value: AppTab.users) {
+                UsersView()
+            }
+            .badge(unreadMessagesCount)
+            Tab("Files", systemImage: "folder", value: AppTab.files) {
+                FilesView()
+            }
             Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
-                SettingsView().modifier(FallbackMiniPlayer(open: openPlayer))
+                SettingsView()
             }
         }
-        .modifier(TabAccessoryMiniPlayer(isVisible: hasCurrentTrack, open: openPlayer))
-        .modifier(RouterPresenters(active: !router.showPlayer))
-        .sheet(isPresented: $router.showPlayer) {
-            NowPlayingView()
-                .modifier(RouterPresenters(active: true))
-                .tint(Color(hex: accentHex))
-        }
+        .modifier(RouterPresenters(active: true))
         .onReceive(app.soulseek.transfers.$activeDownloadCount.removeDuplicates()) { count in
             activeDownloadCount = count
         }
-        .onReceive(app.player.$entries.map { !$0.isEmpty }.removeDuplicates()) { hasTrack in
-            hasCurrentTrack = hasTrack
-        }
-        .onReceive(app.library.$artworkRevision.dropFirst()) { _ in
-            app.player.reloadArtwork()
+        .onReceive(app.soulseek.$unreadMessagesByUser.map { $0.values.reduce(0, +) }.removeDuplicates()) { count in
+            unreadMessagesCount = count
         }
         .onChange(of: accentHex) { _, newHex in
             syncAppIcon(with: newHex)
@@ -48,16 +43,10 @@ struct ContentView: View {
         .tint(Color(hex: accentHex))
     }
 
-    private func openPlayer() {
-        guard hasCurrentTrack else { return }
-        router.showPlayer = true
-    }
-
     private func syncAppIcon(with hex: String) {
         guard UIApplication.shared.supportsAlternateIcons else { return }
         let cleanHex = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).uppercased()
         let iconName = "AppIcon_\(cleanHex)"
-        // Only request alternate icons that actually exist in Info.plist (avoids ColorPicker frame spam).
         let bundleIcons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any]
         let alternates = bundleIcons?["CFBundleAlternateIcons"] as? [String: Any]
         if alternates?[iconName] != nil {
@@ -99,7 +88,7 @@ struct ConnectionBanner: View {
             }
         case .disconnected:
             HStack {
-                Label(soulseek.hasCredentials ? "Disconnected" : "Log in under Settings to search Soulseek",
+                Label(soulseek.hasCredentials ? "Disconnected" : "Log in under Settings to use Soulseek",
                       systemImage: "person.crop.circle.badge.exclamationmark")
                     .foregroundStyle(.secondary)
                     .font(.subheadline)

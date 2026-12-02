@@ -248,7 +248,7 @@ struct DownloadsView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Downloads")
+            .navigationTitle("Transfers")
             .searchable(text: $searchText, prompt: "Filter filename, folder, or user")
             .environment(\.editMode, $editMode)
             .onChange(of: allDownloads.isEmpty) { _, isEmpty in
@@ -905,24 +905,17 @@ struct DownloadRow: View {
     let onShowFolder: (URL) -> Void
     let onBrowsePeer: (BrowseTarget) -> Void
     @EnvironmentObject private var soulseek: SoulseekModel
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var player: Player
     @EnvironmentObject private var router: AppRouter
 
     private var isVideo: Bool { VideoFileSupport.isVideoExtension(item.fileExtension) }
-    private var isAudio: Bool { LibraryStore.audioExtensions.contains(item.fileExtension) }
+    private var isAudio: Bool { LocalFilesStore.audioExtensions.contains(item.fileExtension) }
 
     private func openCompleted(_ url: URL) {
         if isVideo {
             onPlayVideo(url)
             return
         }
-        let libTrack = item.libraryURL.flatMap { library.track(at: $0) } ?? library.track(at: url)
-        if let track = libTrack {
-            player.play([track])
-        } else {
-            onPreview(url)
-        }
+        onPreview(url)
     }
 
     var body: some View {
@@ -966,8 +959,8 @@ struct DownloadRow: View {
                     openCompleted(url)
                 } label: {
                     Label(
-                        isVideo ? "Play Video" : (isAudio ? "Play Track" : "Preview / Open File"),
-                        systemImage: (isVideo || isAudio) ? "play.circle" : "eye"
+                        isVideo ? "Play Video" : "Preview / Open File",
+                        systemImage: isVideo ? "play.circle" : "eye"
                     )
                 }
 
@@ -978,7 +971,7 @@ struct DownloadRow: View {
                 }
 
                 ShareLink(item: url) {
-                    Label("Share / Save to Files…", systemImage: "square.and.arrow.up")
+                    Label("Share / Open in External App…", systemImage: "square.and.arrow.up")
                 }
             }
 
@@ -1001,9 +994,7 @@ struct DownloadRow: View {
             Divider()
 
             Button {
-                let query = (item.filename as NSString).deletingPathExtension
-                    .replacingOccurrences(of: "_", with: " ")
-                router.openSearch(query)
+                router.openSearch(soulseek.findAlternativesQuery(for: item))
             } label: {
                 Label("Search Alternative Sources", systemImage: "magnifyingglass")
             }
@@ -1018,6 +1009,12 @@ struct DownloadRow: View {
                 onBrowsePeer(BrowseTarget(username: item.id.username, folder: ""))
             } label: {
                 Label("Browse All Files from \(item.id.username)", systemImage: "externaldrive.connected.to.line.below")
+            }
+
+            Button {
+                router.openChat(with: item.id.username)
+            } label: {
+                Label("Message \(item.id.username)", systemImage: "bubble.left")
             }
 
             Button {
@@ -1142,8 +1139,8 @@ struct DownloadRow: View {
     }
 
     private func iconForExtension(_ ext: String) -> String {
-        if LibraryStore.audioExtensions.contains(ext) { return "music.note" }
-        if LibraryStore.imageExtensions.contains(ext) { return "photo" }
+        if LocalFilesStore.audioExtensions.contains(ext) { return "music.note" }
+        if LocalFilesStore.imageExtensions.contains(ext) { return "photo" }
         if VideoFileSupport.isVideoExtension(ext) { return "film" }
         if ["zip", "rar", "7z", "tar", "gz"].contains(ext) { return "doc.zipper" }
         if ["pdf", "epub", "txt", "md"].contains(ext) { return "book" }
@@ -1162,8 +1159,6 @@ private struct LocalFileEntry: Identifiable, Sendable {
 struct LocalFolderBrowserView: View {
     let folderURL: URL
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var player: Player
     @State private var entries: [LocalFileEntry] = []
     @State private var previewItem: QuickLookPreviewItem?
     @State private var videoItem: VideoPlaybackItem?
@@ -1211,13 +1206,11 @@ struct LocalFolderBrowserView: View {
                         } else {
                             let ext = entry.url.pathExtension.lowercased()
                             let isVideo = VideoFileSupport.isVideoExtension(ext)
-                            let isAudio = LibraryStore.audioExtensions.contains(ext)
+                            let isAudio = LocalFilesStore.audioExtensions.contains(ext)
                             HStack {
                                 Button {
                                     if isVideo {
                                         videoItem = VideoPlaybackItem(url: entry.url)
-                                    } else if isAudio, let track = library.track(at: entry.url) {
-                                        player.play([track])
                                     } else {
                                         previewItem = QuickLookPreviewItem(url: entry.url)
                                     }

@@ -254,7 +254,10 @@ private final class HTTPSession: @unchecked Sendable {
     private var activeTempFile: URL?
     private var activeUploadHandle: FileHandle?
 
-    private static let allowedExtensions = LibraryStore.audioExtensions.union(LibraryStore.sidecarExtensions)
+    private static let allowedExtensions: Set<String> = LocalFilesStore.audioExtensions
+        .union(LocalFilesStore.imageExtensions)
+        .union(VideoFileSupport.videoExtensions)
+        .union(["lrc", "txt", "nfo", "cue", "log", "pdf", "epub", "zip", "rar", "7z", "tar", "gz"])
     private static let maxUploadBytes = 2 * 1024 * 1024 * 1024  // 2 GiB safety cap
 
     init(
@@ -723,7 +726,7 @@ private final class HTTPSession: @unchecked Sendable {
             let base = target.deletingPathExtension().lastPathComponent.lowercased()
             if let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
                 for case let url as URL in enumerator
-                where LibraryStore.audioExtensions.contains(url.pathExtension.lowercased())
+                where LocalFilesStore.audioExtensions.contains(url.pathExtension.lowercased())
                     && url.deletingPathExtension().lastPathComponent.lowercased() == base {
                     return url.deletingPathExtension().appendingPathExtension("lrc")
                 }

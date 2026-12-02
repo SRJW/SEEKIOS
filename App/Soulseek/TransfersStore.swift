@@ -90,6 +90,11 @@ struct DownloadItem: Identifiable, Equatable {
         if case .completed = state { return true }
         return false
     }
+
+    var queuePlace: UInt32? {
+        if case let .queued(place) = state { return place }
+        return nil
+    }
 }
 
 struct UploadItem: Identifiable, Equatable {
@@ -114,7 +119,7 @@ struct UploadItem: Identifiable, Equatable {
 }
 
 /// Dedicated observable store for transfers so 0.4s download progress ticks never invalidate
-/// SearchView, LibraryView, StatsView, SettingsView, or ContentView.
+/// SearchView, UsersView, FilesView, SettingsView, or ContentView.
 @MainActor
 final class TransfersStore: ObservableObject {
     @Published private(set) var downloads: [DownloadItem] = []
@@ -123,6 +128,8 @@ final class TransfersStore: ObservableObject {
     @Published private(set) var activeUploadCount: Int = 0
     @Published private(set) var totalDownloadSpeed: Double = 0
     @Published private(set) var totalUploadSpeed: Double = 0
+    @Published private(set) var sessionDownloadedBytes: UInt64 = 0
+    @Published private(set) var sessionUploadedBytes: UInt64 = 0
 
     private var indexByID: [DownloadID: Int] = [:]
     private let saveQueue = DispatchQueue(label: "seekios.transfers-history")
@@ -187,6 +194,10 @@ final class TransfersStore: ObservableObject {
     ) {
         let stateChanged: Bool
         if let idx = indexByID[update.id], downloads.indices.contains(idx) {
+            let prevReceived = downloads[idx].received
+            if update.received > prevReceived {
+                sessionDownloadedBytes += (update.received - prevReceived)
+            }
             stateChanged = downloads[idx].state != finalState
             downloads[idx].state = finalState
             downloads[idx].received = update.received
@@ -195,6 +206,9 @@ final class TransfersStore: ObservableObject {
             if let libraryURL { downloads[idx].libraryURL = libraryURL }
         } else {
             stateChanged = true
+            if update.received > 0 {
+                sessionDownloadedBytes += update.received
+            }
             downloads.insert(
                 DownloadItem(
                     id: update.id,
@@ -215,11 +229,18 @@ final class TransfersStore: ObservableObject {
 
     func applyUploadUpdate(_ update: UploadUpdate) {
         if let idx = uploads.firstIndex(where: { $0.id == update.id }) {
+            let prevSent = uploads[idx].sent
+            if update.sent > prevSent {
+                sessionUploadedBytes += (update.sent - prevSent)
+            }
             uploads[idx].state = update.state
             uploads[idx].sent = update.sent
             uploads[idx].size = update.size
             uploads[idx].bytesPerSecond = update.bytesPerSecond
         } else {
+            if update.sent > 0 {
+                sessionUploadedBytes += update.sent
+            }
             uploads.insert(
                 UploadItem(
                     id: update.id,

@@ -305,4 +305,47 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(fb.drain(), rawTail)
         XCTAssertEqual(fb.bufferedCount, 0)
     }
+
+    func testPrivateMessagesAndUserStats() throws {
+        // Outgoing MessageUser (code 22)
+        let msgReq = ServerRequest.messageUser(username: "alice", message: "hello!")
+        XCTAssertEqual(msgReq.code, 22)
+        var r = ByteReader(msgReq.payload)
+        XCTAssertEqual(try r.string(), "alice")
+        XCTAssertEqual(try r.string(), "hello!")
+
+        // Outgoing MessageAcked (code 23)
+        let ackReq = ServerRequest.messageAcked(id: 9001)
+        XCTAssertEqual(ackReq.code, 23)
+        var ackR = ByteReader(ackReq.payload)
+        XCTAssertEqual(try ackR.u32(), 9001)
+
+        // Incoming PrivateMessage (code 22)
+        var pmBody = ByteWriter()
+        pmBody.u32(22)
+        pmBody.u32(9001)
+        pmBody.u32(1_700_000_000)
+        pmBody.string("alice")
+        pmBody.string("welcome!")
+        pmBody.bool(true)
+        XCTAssertEqual(
+            try ServerEvent.decode(pmBody.data),
+            .privateMessage(id: 9001, timestamp: 1_700_000_000, username: "alice", message: "welcome!", isNew: true)
+        )
+
+        // Outgoing GetUserStats (code 36) & Incoming UserStats (code 36)
+        let statsReq = ServerRequest.getUserStats(username: "bob")
+        XCTAssertEqual(statsReq.code, 36)
+        var statsBody = ByteWriter()
+        statsBody.u32(36)
+        statsBody.string("bob")
+        statsBody.u32(450_000)
+        statsBody.u64(42)
+        statsBody.u32(1234)
+        statsBody.u32(87)
+        XCTAssertEqual(
+            try ServerEvent.decode(statsBody.data),
+            .userStats(UserStats(username: "bob", averageSpeed: 450_000, uploadCount: 42, files: 1234, folders: 87))
+        )
+    }
 }

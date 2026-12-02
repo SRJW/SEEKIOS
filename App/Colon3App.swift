@@ -1,39 +1,27 @@
 import SwiftUI
 
-/// Single owner of the app's service graph, held in `@StateObject` so SwiftUI never recreates
-/// services or leaks `TransferMonitor` across `App` struct re-evaluations.
+/// Single owner of Seekios's Soulseek-focused service graph, held in `@StateObject` so SwiftUI
+/// never recreates services or leaks `TransferMonitor` across `App` struct re-evaluations.
 @MainActor
 final class AppContainer: ObservableObject {
-    let library: LibraryStore
+    let files: LocalFilesStore
     let soulseek: SoulseekModel
-    let player: Player
-    let favorites = FavoritesStore()
-    let playlists = PlaylistStore()
-    let completeness = AlbumCompletenessStore()
-    let stats = StatsStore()
     let router = AppRouter()
     let wifi: WiFiTransferServer
     let transferMonitor: TransferMonitor
 
     init() {
         Diagnostics.shared.start()
-        let library = LibraryStore()
-        let player = Player(equalizer: Equalizer())
-        player.library = library
-        player.stats = stats
+        let files = LocalFilesStore()
+        let soulseek = SoulseekModel(files: files)
 
-        let soulseek = SoulseekModel(library: library)
-        soulseek.completeness = completeness
-        soulseek.stats = stats
+        let wifi = WiFiTransferServer(root: files.documentsRoot)
+        wifi.onFilesChanged = { [weak files] in files?.rescan() }
 
-        let wifi = WiFiTransferServer(root: library.root)
-        wifi.onFilesChanged = { [weak library] in library?.rescan() }
-
-        self.library = library
+        self.files = files
         self.soulseek = soulseek
-        self.player = player
         self.wifi = wifi
-        self.transferMonitor = TransferMonitor(soulseek: soulseek, library: library, player: player, stats: stats)
+        self.transferMonitor = TransferMonitor(soulseek: soulseek, files: files)
     }
 }
 
@@ -49,13 +37,7 @@ struct Colon3App: App {
                 .environmentObject(app.soulseek)
                 .environmentObject(app.soulseek.transfers)
                 .environmentObject(app.soulseek.searchStore)
-                .environmentObject(app.library)
-                .environmentObject(app.player)
-                .environmentObject(app.player.clock)
-                .environmentObject(app.favorites)
-                .environmentObject(app.playlists)
-                .environmentObject(app.completeness)
-                .environmentObject(app.stats)
+                .environmentObject(app.files)
                 .environmentObject(app.router)
                 .environmentObject(app.wifi)
                 .onAppear {
@@ -70,7 +52,7 @@ struct Colon3App: App {
                     let inboxURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                         .appendingPathComponent("Inbox", isDirectory: true)
                     Task {
-                        let imported = await app.library.importItems([url])
+                        let imported = await app.files.importItems([url])
                         if imported > 0 && url.isContained(in: inboxURL) {
                             try? FileManager.default.removeItem(at: url)
                         }
@@ -83,11 +65,10 @@ struct Colon3App: App {
                 app.soulseek.reconnectIfNeeded()
                 if wasInBackground {
                     wasInBackground = false
-                    app.library.rescan()
+                    app.files.rescan()
                 }
             case .background:
                 wasInBackground = true
-                app.stats.save()
                 app.soulseek.transfers.persistNow()
                 if app.wifi.isRunning {
                     app.wifi.stop()

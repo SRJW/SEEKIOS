@@ -11,9 +11,7 @@ import UserNotifications
 final class TransferMonitor {
     private let soulseek: SoulseekModel
     private let transfers: TransfersStore
-    private let library: LibraryStore
-    private let player: Player
-    private weak var stats: StatsStore?
+    private let files: LocalFilesStore
     private var subscriptions = Set<AnyCancellable>()
     private var heartbeat: Timer?
     private var lastReconnect = Date.distantPast
@@ -30,12 +28,10 @@ final class TransferMonitor {
     private var retryCounts: [DownloadID: Int] = [:]
     private var pendingRetryTimers: [DownloadID: Task<Void, Never>] = [:]
 
-    init(soulseek: SoulseekModel, library: LibraryStore, player: Player, stats: StatsStore) {
+    init(soulseek: SoulseekModel, files: LocalFilesStore) {
         self.soulseek = soulseek
         self.transfers = soulseek.transfers
-        self.library = library
-        self.player = player
-        self.stats = stats
+        self.files = files
 
         // Clean stale activities from prior runs.
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["seekios.transfer.progress"])
@@ -47,19 +43,19 @@ final class TransferMonitor {
             notifiedCompletedIDs.insert(item.id)
         }
 
-        // Immediate keep-alive response when playback state or active transfer counts change (no 1s lag).
+        // Immediate keep-alive response when active transfer counts change.
         transfers.$activeDownloadCount
-            .combineLatest(transfers.$activeUploadCount, player.$isPlaying)
-            .sink { [weak self] activeDown, activeUp, _ in
+            .combineLatest(transfers.$activeUploadCount)
+            .sink { [weak self] activeDown, activeUp in
                 self?.syncBackgroundKeeper(busyOverride: activeDown > 0 || activeUp > 0)
             }
             .store(in: &subscriptions)
 
         // Throttled 1s refresh for Live Activity, notifications, and auto-retry.
         transfers.$downloads
-            .combineLatest(transfers.$uploads, player.$isPlaying)
+            .combineLatest(transfers.$uploads)
             .throttle(for: .seconds(1.0), scheduler: DispatchQueue.main, latest: true)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _, _ in
                 self?.refresh()
             }
             .store(in: &subscriptions)
@@ -92,7 +88,7 @@ final class TransferMonitor {
         let busy = busyOverride ?? (transfers.activeDownloadCount > 0 || transfers.activeUploadCount > 0)
         let seeding = isSeeding && soulseek.hasCredentials
         let wantsKeeper = (busy && AppSettings.flag(AppSettings.backgroundTransfersKey)) || seeding
-        AudioSessionCoordinator.shared.setBackgroundKeepAliveNeeded(wantsKeeper)
+        BackgroundKeeper.shared.setKeepAliveNeeded(wantsKeeper)
     }
 
     private func update(downloads: [DownloadItem], uploads: [UploadItem]) {
@@ -100,7 +96,7 @@ final class TransferMonitor {
         let sending = uploads.filter { $0.state == .transferring }
         let seeding = isSeeding && soulseek.hasCredentials
 
-        if !activeDownloads.isEmpty {
+        if !activeDownloads.isEmpty && AppSettings.notifyOnComplete {
             requestNotificationPermissionIfNeeded()
         }
 
@@ -167,8 +163,8 @@ final class TransferMonitor {
             bytesPerSecond: speed,
             currentFile: currentFile,
             finished: false,
-            seeding: seeding ? max(library.tracks.count, 1) : 0,
-            sessionUploaded: Double(stats?.sessionUploadedBytes ?? 0)
+            seeding: seeding ? max(files.shareCount, 1) : 0,
+            sessionUploaded: Double(transfers.sessionUploadedBytes)
         )
 
         if state == lastPublishedState && activity != nil {
@@ -201,7 +197,6 @@ final class TransferMonitor {
     private func handleAutoRetry(_ downloads: [DownloadItem]) {
         let currentIDs = Set(downloads.map(\.id))
 
-        // Cancel & prune timers for removed downloads so deleted items are never resurrected.
         for (id, task) in pendingRetryTimers where !currentIDs.contains(id) {
             task.cancel()
             pendingRetryTimers.removeValue(forKey: id)
@@ -215,7 +210,6 @@ final class TransferMonitor {
             case .failed:
                 let attempts = retryCounts[itemID, default: 0]
                 if attempts < 3 && pendingRetryTimers[itemID] == nil {
-                    // Exponential backoff: 45s, 90s, 180s
                     let delaySeconds: UInt64 = 45 * UInt64(1 << attempts)
                     pendingRetryTimers[itemID] = Task { [weak self] in
                         do {
@@ -225,7 +219,6 @@ final class TransferMonitor {
                         }
                         guard let self, !Task.isCancelled else { return }
                         self.pendingRetryTimers.removeValue(forKey: itemID)
-                        // Verify item STILL exists and is STILL `.failed` before retrying.
                         guard let latest = self.transfers.item(for: itemID), latest.isFailed else { return }
                         self.retryCounts[itemID] = attempts + 1
                         self.soulseek.retry(latest)
@@ -240,7 +233,7 @@ final class TransferMonitor {
         }
     }
 
-    // MARK: - Completion Notification
+    // MARK: - Completion Notification & Auto-Clear
 
     private func notifyNewlyCompletedDownloads(_ downloads: [DownloadItem]) {
         var newlyFinished: [DownloadItem] = []
@@ -249,28 +242,34 @@ final class TransferMonitor {
                 if notifiedCompletedIDs.insert(item.id).inserted {
                     newlyFinished.append(item)
                 }
-            } else {
-                notifiedCompletedIDs.remove(item.id)
             }
         }
-
         guard !newlyFinished.isEmpty else { return }
 
+        let remainingActive = downloads.contains(where: \.isActive)
+        if AppSettings.autoClearCompleted {
+            let completedIDs = Set(newlyFinished.map(\.id))
+            soulseek.clearCompleted(in: completedIDs)
+        }
+
+        guard AppSettings.notifyOnComplete else { return }
+        guard UIApplication.shared.applicationState != .active || !remainingActive else { return }
+
         let content = UNMutableNotificationContent()
-        if newlyFinished.count == 1, let first = newlyFinished.first {
+        if newlyFinished.count == 1, let single = newlyFinished.first {
             content.title = "Download Complete"
-            content.body = "\(first.filename) (\(Formatting.bytes(first.size)))"
-        } else if let first = newlyFinished.first {
-            content.title = "\(newlyFinished.count) Downloads Complete"
-            content.body = "\(first.filename) and \(newlyFinished.count - 1) more finished."
+            content.body = single.filename
+        } else {
+            content.title = "Downloads Complete"
+            content.body = "\(newlyFinished.count) files finished downloading."
         }
         content.sound = .default
 
-        let req = UNNotificationRequest(
+        let request = UNNotificationRequest(
             identifier: "seekios.done.\(UUID().uuidString)",
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(req)
+        UNUserNotificationCenter.current().add(request)
     }
 }

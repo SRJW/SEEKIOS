@@ -9,10 +9,13 @@ public enum ServerRequest: Sendable {
     case unwatchUser(username: String)
     case getUserStatus(username: String)
     case connectToPeer(token: UInt32, username: String, type: ConnectionType)
+    case messageUser(username: String, message: String)
+    case messageAcked(id: UInt32)
     case fileSearch(token: UInt32, query: String)
     case setStatus(UInt32)
     case serverPing
     case sharedFoldersFiles(folders: UInt32, files: UInt32)
+    case getUserStats(username: String)
     case haveNoParent(Bool)
     case acceptChildren(Bool)
     case wishlistSearch(token: UInt32, query: String)
@@ -33,10 +36,13 @@ public enum ServerRequest: Sendable {
         case .unwatchUser: return 6
         case .getUserStatus: return 7
         case .connectToPeer: return 18
+        case .messageUser: return 22
+        case .messageAcked: return 23
         case .fileSearch: return 26
         case .setStatus: return 28
         case .serverPing: return 32
         case .sharedFoldersFiles: return 35
+        case .getUserStats: return 36
         case .haveNoParent: return 71
         case .acceptChildren: return 100
         case .wishlistSearch: return 103
@@ -60,12 +66,18 @@ public enum ServerRequest: Sendable {
         case let .getPeerAddress(username),
              let .watchUser(username),
              let .unwatchUser(username),
-             let .getUserStatus(username):
+             let .getUserStatus(username),
+             let .getUserStats(username):
             writer.string(username)
         case let .connectToPeer(token, username, type):
             writer.u32(token)
             writer.string(username)
             writer.string(type.rawValue)
+        case let .messageUser(username, message):
+            writer.string(username)
+            writer.string(message)
+        case let .messageAcked(id):
+            writer.u32(id)
         case let .fileSearch(token, query),
              let .wishlistSearch(token, query):
             writer.u32(token)
@@ -103,7 +115,9 @@ public enum ServerEvent: Equatable, Sendable {
     case watchUser(username: String, exists: Bool, status: UserStatus?)
     case userStatus(username: String, status: UserStatus)
     case connectToPeer(username: String, type: String, ip: String, port: UInt32, token: UInt32)
+    case privateMessage(id: UInt32, timestamp: UInt32, username: String, message: String, isNew: Bool)
     case serverPing
+    case userStats(UserStats)
     case relogged
     case embeddedMessage(distribCode: UInt8, payload: Data)
     case possibleParents([DistributedParent])
@@ -149,8 +163,28 @@ public enum ServerEvent: Equatable, Sendable {
             let port = try reader.u32()
             let token = try reader.u32()
             return .connectToPeer(username: username, type: type, ip: ip, port: port, token: token)
+        case 22:
+            let id = try reader.u32()
+            let timestamp = try reader.u32()
+            let username = try reader.string()
+            let message = try reader.string()
+            let isNew = reader.hasRemaining ? (try reader.bool()) : true
+            return .privateMessage(id: id, timestamp: timestamp, username: username, message: message, isNew: isNew)
         case 32:
             return .serverPing
+        case 36:
+            let username = try reader.string()
+            let avgSpeed = try reader.u32()
+            let uploadCount = try reader.u64()
+            let files = try reader.u32()
+            let folders = try reader.u32()
+            return .userStats(UserStats(
+                username: username,
+                averageSpeed: avgSpeed,
+                uploadCount: uploadCount,
+                files: files,
+                folders: folders
+            ))
         case 41:
             return .relogged
         case 93:

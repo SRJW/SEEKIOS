@@ -23,7 +23,7 @@ struct FolderResult: Identifiable {
     let isHiRes: Bool
     let qualityScore: Int
     let formatSummary: String
-    let coverQuery: String
+    let primaryExtension: String
 
     init(
         id: String,
@@ -90,7 +90,7 @@ struct FolderResult: Identifiable {
             summary += " \(bitrate)k"
         }
         self.formatSummary = summary
-        self.coverQuery = isAudioFolder ? CoverLookup.query(forFolderPath: folder) : ""
+        self.primaryExtension = sortedFiles.first?.fileExtension.lowercased() ?? ""
     }
 }
 
@@ -103,15 +103,6 @@ struct FlatFileResult: Identifiable {
     let slotFree: Bool
     let speed: UInt32
     let queueLength: UInt32
-}
-
-struct TrackCandidate: Identifiable {
-    let username: String
-    let file: SharedFile
-    let slotFree: Bool
-    let speed: UInt32
-    let queueLength: UInt32
-    var id: String { username + "|" + file.path }
 }
 
 /// Pre-indexed directory tree for O(1) folder navigation in RemoteFolderBrowserView
@@ -215,8 +206,6 @@ final class SearchStore: ObservableObject {
     @Published private(set) var hiddenCount = 0
     @Published private(set) var tabs: [SearchTab] = []
     @Published private(set) var activeTabID: UInt32?
-    @Published private(set) var trackCandidates: [TrackCandidate] = []
-    @Published private(set) var isFindingTrack = false
 
     @Published var audioOnly = false {
         didSet { rebuildResults() }
@@ -231,9 +220,6 @@ final class SearchStore: ObservableObject {
     private var pendingByToken: [UInt32: [SearchResponse]] = [:]
     private var flushScheduled = false
     private var searchTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
-    private var trackSearchToken: UInt32?
-    private var trackSearchTitle = ""
-    private var trackTimeoutTask: Task<Void, Never>?
 
     private var browseCache: [String: [SharedFile]] = [:]
     private var directoryIndexCache: [String: RemoteDirectoryIndex] = [:]
@@ -319,36 +305,7 @@ final class SearchStore: ObservableObject {
         hiddenCount = 0
     }
 
-    func beginTrackSearch(title: String, token: UInt32?) {
-        trackTimeoutTask?.cancel()
-        trackCandidates = []
-        trackSearchTitle = AlbumCompletenessStore.normalizeTitle(title)
-        trackSearchToken = token
-        isFindingTrack = token != nil
-        guard token != nil else { return }
-        trackTimeoutTask = Task { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 25_000_000_000)
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.isFindingTrack = false
-        }
-    }
-
-    func stopTrackSearch() {
-        trackTimeoutTask?.cancel()
-        trackTimeoutTask = nil
-        trackSearchToken = nil
-        isFindingTrack = false
-    }
-
     func ingestSearchResponse(_ response: SearchResponse) -> Bool {
-        if response.token == trackSearchToken {
-            addTrackCandidates(from: response)
-            return true
-        }
         guard tabs.contains(where: { $0.id == response.token }) else { return false }
         pendingByToken[response.token, default: []].append(response)
         if !flushScheduled {
@@ -403,11 +360,11 @@ final class SearchStore: ObservableObject {
         for response in tab.responses {
             if blockedSet.contains(response.username.lowercased()) { continue }
 
-            for file in response.files where LibraryStore.imageExtensions.contains(file.fileExtension) {
+            for file in response.files where LocalFilesStore.imageExtensions.contains(file.fileExtension) {
                 images[response.username + "|" + file.folder, default: []].append(file)
             }
             let files = audioOnly
-                ? response.files.filter { LibraryStore.audioExtensions.contains($0.fileExtension) }
+                ? response.files.filter { LocalFilesStore.audioExtensions.contains($0.fileExtension) }
                 : response.files
             for file in files {
                 let key = response.username + "|" + file.folder
@@ -442,28 +399,6 @@ final class SearchStore: ObservableObject {
             return false
         }
         onQueryMatchesUpdated?(currentQuery, results.count)
-    }
-
-    private func addTrackCandidates(from response: SearchResponse) {
-        let wanted = trackSearchTitle
-        let matches = response.files.filter { file in
-            guard LibraryStore.audioExtensions.contains(file.fileExtension) else { return false }
-            let name = AlbumCompletenessStore.normalizeTitle((file.filename as NSString).deletingPathExtension)
-            return wanted.isEmpty || name.contains(wanted)
-        }
-        guard !matches.isEmpty else { return }
-        trackCandidates += matches.prefix(5).map {
-            TrackCandidate(username: response.username, file: $0, slotFree: response.slotFree,
-                           speed: response.averageSpeed, queueLength: response.queueLength)
-        }
-        trackCandidates.sort { lhs, rhs in
-            if lhs.slotFree != rhs.slotFree { return lhs.slotFree }
-            let left = lhs.file.attributes.bitDepth != nil ? 2_000 : Int(lhs.file.attributes.bitrate ?? 0)
-            let right = rhs.file.attributes.bitDepth != nil ? 2_000 : Int(rhs.file.attributes.bitrate ?? 0)
-            if left != right { return left > right }
-            return lhs.speed > rhs.speed
-        }
-        if trackCandidates.count > 60 { trackCandidates.removeLast(trackCandidates.count - 60) }
     }
 
     // MARK: - Remote Directory Tree Cache & Indexing

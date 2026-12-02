@@ -146,32 +146,13 @@ enum Formatting {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    /// "1 hr 12 min" / "42 minutes".
-    static func longDuration(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0, seconds <= Double(Int.max / 2) else { return "0 minutes" }
-        let total = Int(seconds / 60)
-        return total >= 60 ? "\(total / 60) hr \(total % 60) min" : "\(total) minute\(total == 1 ? "" : "s")"
-    }
-
-    /// "3.2 h" / "45 min" for listening totals.
-    static func hours(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0, seconds <= Double(Int.max / 2) else { return "0 min" }
-        if seconds >= 3600 { return String(format: "%.1f h", seconds / 3600) }
-        return "\(Int(seconds / 60)) min"
-    }
-
-    static func sampleRate(_ hertz: Double) -> String {
-        guard hertz.isFinite, hertz > 0, hertz <= Double(UInt32.max) else { return "–" }
-        return kilohertz(UInt32(hertz.rounded())) + " kHz"
-    }
-
     static func kilohertz(_ hertz: UInt32) -> String {
         let value = Double(hertz) / 1000
         return value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
     }
 }
 
-/// How completed downloads are organized inside the chosen download folder (Nicotine+-style).
+/// How completed downloads are organized inside Seekios's native iOS app folders (Nicotine+-style).
 enum DownloadFolderStructure: String, CaseIterable, Identifiable {
     case album = "album"
     case userAndAlbum = "userAndAlbum"
@@ -181,8 +162,8 @@ enum DownloadFolderStructure: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .album: return "Album Folder"
-        case .userAndAlbum: return "User / Album"
+        case .album: return "Album / Folder Name"
+        case .userAndAlbum: return "User / Folder"
         case .flat: return "Flat (No Subfolders)"
         }
     }
@@ -198,32 +179,42 @@ enum DownloadFolderStructure: String, CaseIterable, Identifiable {
 
 /// User-facing switches, stored in UserDefaults so views can bind with @AppStorage.
 enum AppSettings {
-    static let artworkLookupKey = "artworkLookup"
-    static let lyricsLookupKey = "lyricsLookup"
     static let backgroundTransfersKey = "backgroundTransfers"
     static let transferActivityKey = "transferLiveActivity"
-    static let showMissingKey = "showMissingSongs"
-    static let musicBrainzKey = "musicBrainzLookup"
-    /// Defaults to off.
-    static let bitPerfectKey = "bitPerfect"
     static let seedingKey = "seedingMode"
     /// Sharing & privacy on iPhone: opt-in by default to protect battery, cellular data, and privacy.
     static let sharingEnabledKey = "slsk.sharingEnabled"
     static let shareOnWiFiOnlyKey = "slsk.shareOnWiFiOnly"
-    /// Subfolder layout for non-audio downloads inside Seekios/Downloads.
+    /// Subfolder layout for downloads inside Seekios's native folders.
     static let downloadFolderStructureKey = "slsk.downloadFolderStructure"
-    /// Transfer & Soulseek tuning (Nicotine+-style controls).
+    /// Nicotine+-style transfer, speed, and automation controls.
     static let maxConcurrentDownloadsKey = "slsk.maxConcurrentDownloads"
     static let maxConcurrentUploadsKey = "slsk.maxConcurrentUploads"
     static let maxQueuedPerPeerKey = "slsk.maxQueuedPerPeer"
     static let distributedSearchKey = "slsk.distributedSearch"
+    static let downloadSpeedLimitKey = "slsk.downloadSpeedLimitKBps"
+    static let uploadSpeedLimitKey = "slsk.uploadSpeedLimitKBps"
+    static let autoRetryOnPeerOnlineKey = "slsk.autoRetryOnPeerOnline"
+    static let autoClearCompletedKey = "slsk.autoClearCompleted"
+    static let notifyOnCompleteKey = "slsk.notifyOnComplete"
+    static let wishlistAutoSearchKey = "slsk.wishlistAutoSearch"
 
-    static var artworkLookupEnabled: Bool { flag(artworkLookupKey) }
-    static var lyricsLookupEnabled: Bool { flag(lyricsLookupKey) }
     static var sharingEnabled: Bool { UserDefaults.standard.bool(forKey: sharingEnabledKey) }
     static var shareOnWiFiOnly: Bool { flag(shareOnWiFiOnlyKey) }
     static var seedingEnabled: Bool { UserDefaults.standard.bool(forKey: seedingKey) }
     static var distributedSearchEnabled: Bool { flag(distributedSearchKey) }
+    static var autoRetryOnPeerOnline: Bool { flag(autoRetryOnPeerOnlineKey) }
+    static var autoClearCompleted: Bool { UserDefaults.standard.bool(forKey: autoClearCompletedKey) }
+    static var notifyOnComplete: Bool { flag(notifyOnCompleteKey) }
+    static var wishlistAutoSearch: Bool { flag(wishlistAutoSearchKey) }
+
+    static var downloadSpeedLimitKBps: Int {
+        max(0, UserDefaults.standard.integer(forKey: downloadSpeedLimitKey))
+    }
+
+    static var uploadSpeedLimitKBps: Int {
+        max(0, UserDefaults.standard.integer(forKey: uploadSpeedLimitKey))
+    }
 
     static var downloadFolderStructure: DownloadFolderStructure {
         guard let raw = UserDefaults.standard.string(forKey: downloadFolderStructureKey),
@@ -248,14 +239,8 @@ enum AppSettings {
         return value > 0 ? min(max(value, 1), 50) : 10
     }
 
-    /// Most switches default to on.
+    /// Reads a Bool default whose fallback is `true` when never explicitly set.
     static func flag(_ key: String) -> Bool {
-        UserDefaults.standard.object(forKey: key) as? Bool ?? true
-    }
-}
-
-enum HTTP {
-    static var userAgent: String {
-        "Seekios/\(Bundle.appVersion) (https://github.com/SRJW/SEEKIOS)"
+        UserDefaults.standard.object(forKey: key) == nil ? true : UserDefaults.standard.bool(forKey: key)
     }
 }
