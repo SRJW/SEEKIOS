@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UIKit
 
 /// Settings › Diagnostics & Logs: the live session log and any crash reports, with share and clear.
 struct DiagnosticsView: View {
@@ -202,4 +203,19 @@ struct CrashDetailView: View {
             text = loaded
         }
     }
+}
+
+struct ExportFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
