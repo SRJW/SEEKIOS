@@ -5,98 +5,161 @@ import SoulseekKit
 import SwiftVLC
 import UIKit
 
+enum ThumbnailMediaKind: String, Hashable, Sendable {
+    case audio
+    case video
+}
+
 /// Identifies what kind of thumbnail to render for a Search result, Transfer item, or Local file.
 enum ThumbnailSource: Hashable, Sendable {
-    case remoteAlbum(query: String)
-    case localFile(url: URL, fallbackQuery: String?)
+    case remoteMedia(query: String, fallbackQuery: String, kind: ThumbnailMediaKind)
+    case localFile(url: URL, fallbackQuery: String?, fallbackKind: ThumbnailMediaKind)
 
     var cacheKey: String {
         switch self {
-        case let .remoteAlbum(query):
-            return "remote|\(query.lowercased())"
-        case let .localFile(url, fallbackQuery):
-            return "local|\(url.path)|\(fallbackQuery?.lowercased() ?? "")"
+        case let .remoteMedia(query, fallback, kind):
+            return "remote|\(kind.rawValue)|\(query.lowercased())|\(fallback.lowercased())"
+        case let .localFile(url, fallbackQuery, fallbackKind):
+            return "local|\(url.path)|\(fallbackKind.rawValue)|\(fallbackQuery?.lowercased() ?? "")"
         }
     }
 }
 
-/// Cleans Soulseek folder/file names into accurate cover lookup queries (e.g. "Artist - Album [FLAC 24bit]" -> "Artist Album").
+/// Cleans Soulseek folder/file names into accurate cover/poster lookup queries for music AND video.
 enum ThumbnailQueryBuilder {
-    private static let noisePatterns: [String] = [
+    private static let discRegex = try! NSRegularExpression(
+        pattern: #"^(?:cd|disc|disk|season|s)\s*\d+$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let bracketRegexes: [NSRegularExpression] = [
         #"\[[^\]]*\]"#,
-        #"\((?:19|20)\d{2}[^)]*\)"#,
-        #"\((?:flac|mp3|wav|alac|aac|ogg|opus|web|cd|vinyl|lp|ep|deluxe|remaster(?:ed)?|24[\s\-]?bit|16[\s\-]?bit|320|v0|cbr|vbr)[^)]*\)"#,
-        #"\b(?:flac|mp3|wav|aiff|alac|aac|m4a|ogg|opus|320\s?kbps|320k|256k|192k|v0|v2|24bit|16bit|24-96|24-48|24-44\.1|16-44\.1|web[\-\s]?dl|webrip|cdrip|vinyl|lossless|hi[\-\s]?res|disc\s?\d+|cd\s?\d+)\b"#,
-    ]
+        #"\([^)]*\)"#,
+        #"\{[^}]*\}"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let releaseJunkRegex = try! NSRegularExpression(
+        pattern: #"\b(?:flac|mp3|wav|aiff|alac|aac|m4a|ogg|opus|320\s?kbps|320k|256k|192k|v0|v2|vbr|cbr|24[\s\-]?bit|16[\s\-]?bit|24-\d+|16-44(?:\.1)?|hi[\-\s]?res|lossless|remaster(?:ed)?|deluxe(?:\s+edition)?|vinyl|cdrip|web[\-\s]?dl|webrip|bluray|bdrip|brrip|dvdrip|hdrip|remux|proper|repack|1080p|2160p|720p|480p|4k|uhd|hdr10\+?|hdr|dv|dovi|x264|x265|h\.?264|h\.?265|hevc|av1|avc|xvid|divx|10bit|8bit|ddp?5\.?1|aac2\.?0|dts(?:\-?hd)?|truehd|atmos|multi|dual|subbed|dubbed|mkv|mp4|avi|s\d{1,2}e\d{1,3}|e\d{1,3}|(?:19|20)\d{2})\b"#,
+        options: [.caseInsensitive]
+    )
 
     private static let genericFolders: Set<String> = [
-        "music", "downloads", "complete", "completed", "soulseek", "shared", "audio",
-        "flac", "mp3", "albums", "lossless", "misc", "unsorted", "new", "cd1", "cd2", "disc 1", "disc 2"
+        "music", "musique", "musica", "downloads", "download", "complete", "completed",
+        "soulseek", "shared", "share", "audio", "video", "videos", "movies", "films",
+        "peliculas", "series", "tv", "shows", "anime", "flac", "mp3", "albums",
+        "lossless", "misc", "unsorted", "new", "incoming", "public", "files", "media"
     ]
 
-    static func query(forFolderPath path: String) -> String {
-        let parts = path
+    /// Returns `(primaryQuery, fallbackSearchQuery)` for a Soulseek folder result.
+    static func queries(forFolderPath path: String, fallbackSearch: String, isVideo: Bool) -> (primary: String, fallback: String) {
+        var parts = path
             .split(whereSeparator: { $0 == "\\" || $0 == "/" })
             .map(String.init)
             .filter { !$0.isEmpty && !$0.hasPrefix("@@") }
 
-        guard !parts.isEmpty else { return "" }
-        let leaf = clean(parts[parts.count - 1])
-        let parent = parts.count >= 2 ? clean(parts[parts.count - 2]) : ""
+        if let last = parts.last,
+           discRegex.firstMatch(in: last, range: NSRange(last.startIndex..., in: last)) != nil,
+           parts.count > 1 {
+            parts.removeLast()
+        }
 
+        let cleanFallback = clean(fallbackSearch)
+        guard !parts.isEmpty else { return (cleanFallback, cleanFallback) }
+
+        let rawLeaf = parts[parts.count - 1]
+        let leaf = clean(rawLeaf)
+
+        // Videos: movie/episode folder or filename itself is the best title; parent is usually "Movies"/"Series".
+        if isVideo {
+            if !leaf.isEmpty && !genericFolders.contains(leaf.lowercased()) {
+                return (leaf, cleanFallback)
+            }
+            return (cleanFallback, leaf)
+        }
+
+        // Audio: if leaf already contains "Artist - Album", keep it standalone without prepending parent.
+        if rawLeaf.contains(" - ") || rawLeaf.contains(" – ") || parts.count < 2 {
+            let resolved = leaf.isEmpty ? cleanFallback : leaf
+            return (resolved, cleanFallback)
+        }
+
+        let parent = clean(parts[parts.count - 2])
         if !parent.isEmpty,
            !genericFolders.contains(parent.lowercased()),
            parent.count >= 2,
            !leaf.lowercased().contains(parent.lowercased()) {
-            return "\(parent) \(leaf)".trimmingCharacters(in: .whitespaces)
+            let combined = "\(parent) \(leaf)".trimmingCharacters(in: .whitespaces)
+            return (combined, leaf.isEmpty ? cleanFallback : leaf)
         }
-        return leaf
+
+        let resolved = leaf.isEmpty ? cleanFallback : leaf
+        return (resolved, cleanFallback)
     }
 
-    static func query(forFilename filename: String, folderName: String) -> String {
+    static func query(forFolderPath path: String) -> String {
+        queries(forFolderPath: path, fallbackSearch: "", isVideo: false).primary
+    }
+
+    static func query(forFilename filename: String, folderName: String, isVideo: Bool = false) -> String {
+        let stem = (filename as NSString).deletingPathExtension
+        let withoutTrackNum = stem.replacingOccurrences(of: #"^\d{1,3}[\s._\-]+"#, with: "", options: .regularExpression)
+        let cleanedStem = clean(withoutTrackNum)
+        if isVideo, !cleanedStem.isEmpty {
+            return cleanedStem
+        }
         let cleanedFolder = clean(folderName)
         if !cleanedFolder.isEmpty, !genericFolders.contains(cleanedFolder.lowercased()), cleanedFolder.count >= 3 {
             return cleanedFolder
         }
-        let stem = (filename as NSString).deletingPathExtension
-        let withoutTrackNum = stem.replacingOccurrences(of: #"^\d{1,3}[\s._\-]+"#, with: "", options: .regularExpression)
-        return clean(withoutTrackNum)
+        return cleanedStem
     }
 
-    private static func clean(_ raw: String) -> String {
+    static func clean(_ raw: String) -> String {
         var text = raw
-        for pattern in noisePatterns {
-            text = text.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
-        }
-        text = text
             .replacingOccurrences(of: "_", with: " ")
             .replacingOccurrences(of: ".", with: " ")
-            .replacingOccurrences(of: #"^\s*(?:19|20)\d{2}\s*[\-–—]\s*"#, with: "", options: .regularExpression)
+
+        for regex in bracketRegexes {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+        }
+        let junkRange = NSRange(text.startIndex..., in: text)
+        text = releaseJunkRegex.stringByReplacingMatches(in: text, range: junkRange, withTemplate: " ")
+
+        text = text
             .replacingOccurrences(of: #"\s*[\-–—]+\s*"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-.–_")))
         return text
     }
 }
 
-/// Fast, memory-safe thumbnail cache covering:
-/// 1. Remote album art for Search & active/queued audio Transfers (iTunes Search API + disk cache).
+/// Fast, rate-limit-safe thumbnail cache covering:
+/// 1. Remote artwork for Search & active/queued Transfers (Audio albums/songs + Video movies/TV via iTunes Search API,
+///    strictly paced at >= 0.85s between requests so Apple never HTTP-403/429 blocks bursts).
 /// 2. Local video frame thumbnails (AVFoundation for MP4/MOV + SwiftVLC for MKV/AVI/WebM/FLV).
 /// 3. Local image downsampling & embedded/sibling audio cover art.
 actor ThumbnailStore {
     static let shared = ThumbnailStore()
 
+    private enum LookupOutcome {
+        case found(Data)
+        case notFound
+        case transientFailure
+    }
+
     private let memory = NSCache<NSString, UIImage>()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
     private var negativeCache = Set<String>()
-    private var activeRemoteLookups = 0
     private var remoteWaiters: [CheckedContinuation<Void, Never>] = []
-    private let maxConcurrentRemote = 4
+    private var isRemoteWorkerRunning = false
+    private var lastRemoteRequestAt = Date.distantPast
+    private let remoteMinSpacing: TimeInterval = 0.85
     private let cacheDir: URL
 
     private init() {
-        memory.countLimit = 300
-        memory.totalCostLimit = 40 * 1024 * 1024  // 40 MB RAM cap
+        memory.countLimit = 350
+        memory.totalCostLimit = 45 * 1024 * 1024  // 45 MB RAM cap
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let dir = caches.appendingPathComponent("Thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -115,6 +178,8 @@ actor ThumbnailStore {
             return await existing.value
         }
 
+        // Detached / unstructured worker so SwiftUI row scroll cancellation doesn't poison inFlight
+        // or permanently mark cancelled rows as missing.
         let task = Task<UIImage?, Never> {
             await self.load(source: source, key: key, maxPixel: maxPixel)
         }
@@ -160,25 +225,35 @@ actor ThumbnailStore {
             return img
         }
 
-        let fetchedData: Data?
+        let outcome: LookupOutcome
         switch source {
-        case let .remoteAlbum(query):
-            fetchedData = await fetchRemoteAlbumArtwork(query: query)
-        case let .localFile(url, fallbackQuery):
-            fetchedData = await extractLocalThumbnail(url: url, fallbackQuery: fallbackQuery, maxPixel: maxPixel)
+        case let .remoteMedia(query, fallbackQuery, kind):
+            outcome = await fetchRemoteArtworkWithFallback(primary: query, fallback: fallbackQuery, kind: kind)
+        case let .localFile(url, fallbackQuery, fallbackKind):
+            outcome = await extractLocalThumbnail(url: url, fallbackQuery: fallbackQuery, fallbackKind: fallbackKind, maxPixel: maxPixel)
         }
 
-        guard let data = fetchedData,
-              let img = Self.downsample(data: data, maxPixel: maxPixel) ?? UIImage(data: data) else {
+        switch outcome {
+        case let .found(data):
+            guard let img = Self.downsample(data: data, maxPixel: maxPixel) ?? UIImage(data: data) else {
+                negativeCache.insert(key)
+                return nil
+            }
+            if let jpeg = img.jpegData(compressionQuality: 0.84) {
+                try? jpeg.write(to: diskFile, options: .atomic)
+            }
+            storeInMemory(img, forKey: key)
+            return img
+
+        case .notFound:
+            // Genuine HTTP 200 empty match -> remember so we don't repeat useless queries.
             negativeCache.insert(key)
             return nil
-        }
 
-        if let jpeg = img.jpegData(compressionQuality: 0.82) {
-            try? jpeg.write(to: diskFile, options: .atomic)
+        case .transientFailure:
+            // Network timeout / rate limit -> NEVER poison negativeCache so next scroll retries cleanly!
+            return nil
         }
-        storeInMemory(img, forKey: key)
-        return img
     }
 
     private func storeInMemory(_ image: UIImage, forKey key: String) {
@@ -188,47 +263,55 @@ actor ThumbnailStore {
 
     // MARK: - Local File Thumbnails (Video / Image / Audio)
 
-    private func extractLocalThumbnail(url: URL, fallbackQuery: String?, maxPixel: Int) async -> Data? {
+    private func extractLocalThumbnail(
+        url: URL,
+        fallbackQuery: String?,
+        fallbackKind: ThumbnailMediaKind,
+        maxPixel: Int
+    ) async -> LookupOutcome {
         guard FileManager.default.fileExists(atPath: url.path) else {
             if let fallbackQuery, !fallbackQuery.isEmpty {
-                return await fetchRemoteAlbumArtwork(query: fallbackQuery)
+                return await fetchRemoteArtworkWithFallback(primary: fallbackQuery, fallback: "", kind: fallbackKind)
             }
-            return nil
+            return .transientFailure
         }
 
         let ext = url.pathExtension.lowercased()
 
-        // 1. Local Image
         if LocalFilesStore.imageExtensions.contains(ext) {
-            return try? Data(contentsOf: url)
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                return .found(data)
+            }
+            return .notFound
         }
 
-        // 2. Local Video (native AVFoundation first for MP4/MOV/M4V, SwiftVLC for MKV/AVI/WebM/FLV & fallback)
         if VideoFileSupport.isVideoExtension(ext) {
             if ["mp4", "mov", "m4v", "3gp"].contains(ext),
                let avData = await generateAVVideoThumbnail(url: url, maxPixel: maxPixel) {
-                return avData
+                return .found(avData)
             }
             if let vlcData = await generateVLCVideoThumbnail(url: url, width: max(maxPixel, 240)) {
-                return vlcData
+                return .found(vlcData)
             }
-            return await generateAVVideoThumbnail(url: url, maxPixel: maxPixel)
+            if let avData = await generateAVVideoThumbnail(url: url, maxPixel: maxPixel) {
+                return .found(avData)
+            }
+            return .notFound
         }
 
-        // 3. Local Audio (embedded artwork -> sibling cover image -> remote fallback)
         if LocalFilesStore.audioExtensions.contains(ext) {
             if let embedded = await extractEmbeddedAudioArtwork(url: url) {
-                return embedded
+                return .found(embedded)
             }
             if let sibling = findSiblingCoverImage(nextTo: url) {
-                return sibling
+                return .found(sibling)
             }
             if let fallbackQuery, !fallbackQuery.isEmpty {
-                return await fetchRemoteAlbumArtwork(query: fallbackQuery)
+                return await fetchRemoteArtworkWithFallback(primary: fallbackQuery, fallback: "", kind: .audio)
             }
         }
 
-        return nil
+        return .notFound
     }
 
     private func generateAVVideoThumbnail(url: URL, maxPixel: Int) async -> Data? {
@@ -249,7 +332,7 @@ actor ThumbnailStore {
             generator.generateCGImageAsynchronously(for: targetTime) { cgImage, _, _ in
                 if let cgImage {
                     let img = UIImage(cgImage: cgImage)
-                    cont.resume(returning: img.jpegData(compressionQuality: 0.82))
+                    cont.resume(returning: img.jpegData(compressionQuality: 0.84))
                 } else {
                     cont.resume(returning: nil)
                 }
@@ -269,7 +352,6 @@ actor ThumbnailStore {
         ), !png.isEmpty {
             return png
         }
-        // Fallback near start for short clips (< 5 seconds).
         if let png = try? await media.thumbnail(
             at: .milliseconds(500),
             width: width,
@@ -303,7 +385,7 @@ actor ThumbnailStore {
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
-        let preferred = ["cover", "folder", "front", "album", "artwork"]
+        let preferred = ["cover", "folder", "front", "album", "artwork", "poster"]
         let images = items.filter { LocalFilesStore.imageExtensions.contains($0.pathExtension.lowercased()) }
         for name in preferred {
             if let match = images.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased() == name }),
@@ -317,36 +399,64 @@ actor ThumbnailStore {
         return nil
     }
 
-    // MARK: - Remote Album Cover Lookup (iTunes Search API, Concurrency-Throttled)
+    // MARK: - Paced Remote Artwork Lookup (Music + Movies/TV via iTunes Search API)
 
-    private func acquireRemoteSlot() async {
-        if activeRemoteLookups < maxConcurrentRemote {
-            activeRemoteLookups += 1
-            return
+    private func acquirePacedRemoteTurn() async {
+        if isRemoteWorkerRunning {
+            await withCheckedContinuation { cont in
+                remoteWaiters.append(cont)
+            }
+        } else {
+            isRemoteWorkerRunning = true
         }
-        await withCheckedContinuation { cont in
-            remoteWaiters.append(cont)
+
+        let elapsed = Date().timeIntervalSince(lastRemoteRequestAt)
+        if elapsed < remoteMinSpacing {
+            let waitNs = UInt64((remoteMinSpacing - elapsed) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: waitNs)
         }
+        lastRemoteRequestAt = Date()
     }
 
-    private func releaseRemoteSlot() {
+    private func releasePacedRemoteTurn() {
         if !remoteWaiters.isEmpty {
             let next = remoteWaiters.removeFirst()
             next.resume()
         } else {
-            activeRemoteLookups = max(0, activeRemoteLookups - 1)
+            isRemoteWorkerRunning = false
         }
     }
 
-    private func fetchRemoteAlbumArtwork(query: String) async -> Data? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return nil }
+    private func fetchRemoteArtworkWithFallback(
+        primary: String,
+        fallback: String,
+        kind: ThumbnailMediaKind
+    ) async -> LookupOutcome {
+        var candidates: [String] = []
+        let p = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.count >= 2 { candidates.append(p) }
+        if f.count >= 2 && f.caseInsensitiveCompare(p) != .orderedSame {
+            candidates.append(f)
+        }
+        guard !candidates.isEmpty else { return .notFound }
 
-        await acquireRemoteSlot()
-        defer { releaseRemoteSlot() }
+        var sawTransientError = false
+        for candidate in candidates {
+            let outcome = await queryITunesArtwork(term: candidate, kind: kind)
+            switch outcome {
+            case .found:
+                return outcome
+            case .notFound:
+                continue
+            case .transientFailure:
+                sawTransientError = true
+            }
+        }
+        return sawTransientError ? .transientFailure : .notFound
+    }
 
-        guard !Task.isCancelled else { return nil }
-
+    private func queryITunesArtwork(term: String, kind: ThumbnailMediaKind) async -> LookupOutcome {
         struct ITunesResponse: Decodable {
             struct Result: Decodable {
                 let artworkUrl100: String?
@@ -354,38 +464,69 @@ actor ThumbnailStore {
             let results: [Result]
         }
 
-        for entity in ["album", "song"] {
-            var comps = URLComponents(string: "https://itunes.apple.com/search")
-            comps?.queryItems = [
-                URLQueryItem(name: "term", value: trimmed),
-                URLQueryItem(name: "media", value: "music"),
-                URLQueryItem(name: "entity", value: entity),
-                URLQueryItem(name: "limit", value: "1"),
-            ]
-            guard let searchURL = comps?.url else { continue }
-            var req = URLRequest(url: searchURL)
-            req.timeoutInterval = 8
+        let searchSpecs: [(media: String, entity: String)] = switch kind {
+        case .audio:
+            [("music", "album"), ("music", "song")]
+        case .video:
+            [("movie", "movie"), ("tvShow", "tvSeason"), ("musicVideo", "musicVideo")]
+        }
 
-            guard let (data, response) = try? await URLSession.shared.data(for: req),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  let decoded = try? JSONDecoder().decode(ITunesResponse.self, from: data),
-                  let art100 = decoded.results.first?.artworkUrl100 else {
+        var hadNetworkSuccess = false
+        for spec in searchSpecs {
+            await acquirePacedRemoteTurn()
+            let queryResult: Result<(Data, URLResponse), Error>
+            do {
+                var comps = URLComponents(string: "https://itunes.apple.com/search")
+                comps?.queryItems = [
+                    URLQueryItem(name: "term", value: term),
+                    URLQueryItem(name: "media", value: spec.media),
+                    URLQueryItem(name: "entity", value: spec.entity),
+                    URLQueryItem(name: "limit", value: "3"),
+                ]
+                guard let searchURL = comps?.url else {
+                    releasePacedRemoteTurn()
+                    continue
+                }
+                var req = URLRequest(url: searchURL)
+                req.timeoutInterval = 10
+                let pair = try await URLSession.shared.data(for: req)
+                queryResult = .success(pair)
+            } catch {
+                queryResult = .failure(error)
+            }
+            releasePacedRemoteTurn()
+
+            guard case let .success((data, response)) = queryResult,
+                  let http = response as? HTTPURLResponse else {
                 continue
             }
 
-            let hiRes = art100.replacingOccurrences(of: "100x100bb", with: "300x300bb")
+            if http.statusCode == 403 || http.statusCode == 429 || http.statusCode >= 500 {
+                // Back off slightly if Apple signals rate pressure.
+                lastRemoteRequestAt = Date().addingTimeInterval(2.5)
+                return .transientFailure
+            }
+            guard http.statusCode == 200 else { continue }
+            hadNetworkSuccess = true
+
+            guard let decoded = try? JSONDecoder().decode(ITunesResponse.self, from: data),
+                  let art100 = decoded.results.compactMap(\.artworkUrl100).first else {
+                continue
+            }
+
+            let hiRes = art100.replacingOccurrences(of: "100x100bb", with: "600x600bb")
             guard let imgURL = URL(string: hiRes) ?? URL(string: art100) else { continue }
+
             var imgReq = URLRequest(url: imgURL)
-            imgReq.timeoutInterval = 8
+            imgReq.timeoutInterval = 10
             if let (imgData, imgResp) = try? await URLSession.shared.data(for: imgReq),
-               let imgHTTP = imgResp as? HTTPURLResponse,
-               (200..<300).contains(imgHTTP.statusCode),
+               (imgResp as? HTTPURLResponse)?.statusCode == 200,
                !imgData.isEmpty {
-                return imgData
+                return .found(imgData)
             }
         }
-        return nil
+
+        return hadNetworkSuccess ? .notFound : .transientFailure
     }
 
     // MARK: - Fast ImageIO Downsampling

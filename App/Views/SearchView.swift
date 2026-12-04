@@ -594,11 +594,12 @@ struct FolderRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             ThumbnailView(
-                source: folder.thumbnailQuery.isEmpty ? nil : .remoteAlbum(query: folder.thumbnailQuery),
+                source: folder.thumbnailSource,
                 placeholderLabel: folder.name,
                 extensionHint: folder.primaryExtension,
                 size: 56,
-                cornerRadius: 9
+                cornerRadius: 9,
+                showVideoPlayBadge: folder.isVideoFolder && !folder.isAudioFolder
             )
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -676,7 +677,7 @@ struct FolderDetailView: View {
                 Section {
                     HStack(spacing: 16) {
                         ThumbnailView(
-                            source: folder.thumbnailQuery.isEmpty ? nil : .remoteAlbum(query: folder.thumbnailQuery),
+                            source: folder.thumbnailSource,
                             placeholderLabel: folder.name,
                             extensionHint: folder.primaryExtension,
                             size: 88,
@@ -1168,12 +1169,21 @@ struct FileRow: View {
     var onBrowseFolder: ((BrowseTarget) -> Void)? = nil
     @EnvironmentObject private var soulseek: SoulseekModel
 
+    @EnvironmentObject private var searchStore: SearchStore
+
     private var flatThumbnailSource: ThumbnailSource? {
         guard showUserBadge else { return nil }
-        guard LocalFilesStore.audioExtensions.contains(file.fileExtension.lowercased()) else { return nil }
-        let q = ThumbnailQueryBuilder.query(forFolderPath: file.folder)
-        let resolved = q.isEmpty ? ThumbnailQueryBuilder.query(forFilename: file.filename, folderName: file.folderName) : q
-        return resolved.isEmpty ? nil : .remoteAlbum(query: resolved)
+        let ext = file.fileExtension.lowercased()
+        let isVideo = VideoFileSupport.isVideoExtension(ext)
+        let isAudio = LocalFilesStore.audioExtensions.contains(ext)
+        guard isVideo || isAudio else { return nil }
+
+        let kind: ThumbnailMediaKind = isVideo ? .video : .audio
+        let primary = ThumbnailQueryBuilder.query(forFilename: file.filename, folderName: file.folderName, isVideo: isVideo)
+        let fallback = ThumbnailQueryBuilder.clean(searchStore.currentQuery)
+        let resolved = primary.isEmpty ? fallback : primary
+        guard !resolved.isEmpty else { return nil }
+        return .remoteMedia(query: resolved, fallbackQuery: fallback, kind: kind)
     }
 
     var body: some View {
@@ -1184,7 +1194,8 @@ struct FileRow: View {
                     placeholderLabel: file.folderName.isEmpty ? file.filename : file.folderName,
                     extensionHint: file.fileExtension,
                     size: 44,
-                    cornerRadius: 8
+                    cornerRadius: 8,
+                    showVideoPlayBadge: VideoFileSupport.isVideoExtension(file.fileExtension)
                 )
             }
             VStack(alignment: .leading, spacing: 2) {

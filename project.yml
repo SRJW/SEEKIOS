@@ -42,7 +42,9 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
-        NSLocalNetworkUsageDescription: "Seekios uses the local network for Wi-Fi Transfer, so a computer on your Wi-Fi can add or download files."
+        NSLocalNetworkUsageDescription: "Seekios uses the local network for Wi-Fi Transfer and Chromecast / VLC video casting."
+        NSBonjourServices:
+          - _googlecast._tcp
         CFBundleURLTypes:
           - CFBundleURLName: com.srjw.seekios
             CFBundleURLSchemes: [colon3, seekios]

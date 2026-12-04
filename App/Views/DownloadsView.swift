@@ -641,15 +641,21 @@ struct DownloadsView: View {
             return false
         }), case let .completed(url) = completedItem.state {
             let ext = completedItem.fileExtension
-            let fallback: String? = LocalFilesStore.audioExtensions.contains(ext)
-                ? ThumbnailQueryBuilder.query(forFolderPath: group.folderPath)
+            let isVid = VideoFileSupport.isVideoExtension(ext)
+            let kind: ThumbnailMediaKind = isVid ? .video : .audio
+            let fallback: String? = (LocalFilesStore.audioExtensions.contains(ext) || isVid)
+                ? ThumbnailQueryBuilder.query(forFilename: completedItem.filename, folderName: group.title, isVideo: isVid)
                 : nil
-            return .localFile(url: url, fallbackQuery: fallback)
+            return .localFile(url: url, fallbackQuery: fallback, fallbackKind: kind)
         }
-        if group.items.contains(where: { LocalFilesStore.audioExtensions.contains($0.fileExtension) }) {
-            let query = ThumbnailQueryBuilder.query(forFolderPath: group.folderPath)
-            if !query.isEmpty {
-                return .remoteAlbum(query: query)
+        let hasVideo = group.items.contains { VideoFileSupport.isVideoExtension($0.fileExtension) }
+        let hasAudio = group.items.contains { LocalFilesStore.audioExtensions.contains($0.fileExtension) }
+        if hasVideo || hasAudio {
+            let kind: ThumbnailMediaKind = (hasVideo && !hasAudio) ? .video : .audio
+            let pair = ThumbnailQueryBuilder.queries(forFolderPath: group.folderPath, fallbackSearch: group.title, isVideo: kind == .video)
+            let q = pair.primary.isEmpty ? pair.fallback : pair.primary
+            if !q.isEmpty {
+                return .remoteMedia(query: q, fallbackQuery: pair.fallback, kind: kind)
             }
         }
         return nil
@@ -950,17 +956,18 @@ struct DownloadRow: View {
     }
 
     private var thumbnailSource: ThumbnailSource? {
-        let fallbackAudioQuery: String? = isAudio
-            ? ThumbnailQueryBuilder.query(forFilename: item.filename, folderName: item.leafFolder)
+        let kind: ThumbnailMediaKind = isVideo ? .video : .audio
+        let fallbackQuery: String? = (isAudio || isVideo)
+            ? ThumbnailQueryBuilder.query(forFilename: item.filename, folderName: item.leafFolder, isVideo: isVideo)
             : nil
         if case let .completed(url) = item.state {
             if isVideo || isAudio || LocalFilesStore.imageExtensions.contains(item.fileExtension) {
-                return .localFile(url: url, fallbackQuery: fallbackAudioQuery)
+                return .localFile(url: url, fallbackQuery: fallbackQuery, fallbackKind: kind)
             }
             return nil
         }
-        if let q = fallbackAudioQuery, !q.isEmpty {
-            return .remoteAlbum(query: q)
+        if let q = fallbackQuery, !q.isEmpty {
+            return .remoteMedia(query: q, fallbackQuery: item.leafFolder, kind: kind)
         }
         return nil
     }
@@ -1270,9 +1277,10 @@ struct LocalFolderBrowserView: View {
                                             source: (isVideo || isAudio || LocalFilesStore.imageExtensions.contains(ext))
                                                 ? .localFile(
                                                     url: entry.url,
-                                                    fallbackQuery: isAudio
-                                                        ? ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: folderURL.lastPathComponent)
-                                                        : nil
+                                                    fallbackQuery: (isAudio || isVideo)
+                                                        ? ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: folderURL.lastPathComponent, isVideo: isVideo)
+                                                        : nil,
+                                                    fallbackKind: isVideo ? .video : .audio
                                                 )
                                                 : nil,
                                             placeholderLabel: entry.name,

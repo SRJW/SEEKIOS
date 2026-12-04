@@ -254,12 +254,9 @@ struct LocalDirectoryContentView: View {
     }
 
     private func directoryRow(_ entry: LocalEntry) -> some View {
-        let thumbSource: ThumbnailSource? = scope == .music
-            ? {
-                let q = ThumbnailQueryBuilder.query(forFolderPath: entry.name)
-                return q.isEmpty ? nil : .remoteAlbum(query: q)
-            }()
-            : nil
+        let kind: ThumbnailMediaKind = scope == .music ? .audio : .video
+        let q = ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: "", isVideo: kind == .video)
+        let thumbSource: ThumbnailSource? = q.isEmpty ? nil : .remoteMedia(query: q, fallbackQuery: "", kind: kind)
         return HStack(spacing: 12) {
             ThumbnailView(
                 source: thumbSource,
@@ -286,9 +283,10 @@ struct LocalDirectoryContentView: View {
         let thumbSource: ThumbnailSource? = (isVideo || isAudio || isImage)
             ? .localFile(
                 url: entry.url,
-                fallbackQuery: isAudio
-                    ? ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: directory.lastPathComponent)
-                    : nil
+                fallbackQuery: (isAudio || isVideo)
+                    ? ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: directory.lastPathComponent, isVideo: isVideo)
+                    : nil,
+                fallbackKind: isVideo ? .video : .audio
             )
             : nil
 

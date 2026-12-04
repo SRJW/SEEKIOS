@@ -19,12 +19,13 @@ struct FolderResult: Identifiable {
     let totalSize: UInt64
     let extensions: Set<String>
     let isAudioFolder: Bool
+    let isVideoFolder: Bool
     let isLossless: Bool
     let isHiRes: Bool
     let qualityScore: Int
     let formatSummary: String
     let primaryExtension: String
-    let thumbnailQuery: String
+    let thumbnailSource: ThumbnailSource?
 
     init(
         id: String,
@@ -34,7 +35,8 @@ struct FolderResult: Identifiable {
         images: [SharedFile],
         slotFree: Bool,
         speed: UInt32,
-        queueLength: UInt32
+        queueLength: UInt32,
+        searchQuery: String = ""
     ) {
         self.id = id
         self.username = username
@@ -59,7 +61,10 @@ struct FolderResult: Identifiable {
 
         let exts = Set(sortedFiles.map { $0.fileExtension.lowercased() })
         self.extensions = exts
-        self.isAudioFolder = !exts.isDisjoint(with: ResultFilters.audioSet)
+        let audio = !exts.isDisjoint(with: ResultFilters.audioSet)
+        let video = !exts.isDisjoint(with: ResultFilters.videoSet)
+        self.isAudioFolder = audio
+        self.isVideoFolder = video
         let lossless = !sortedFiles.isEmpty && sortedFiles.allSatisfy { file in
             ["flac", "wav", "aif", "aiff", "alac"].contains(file.fileExtension.lowercased()) || file.attributes.bitDepth != nil
         }
@@ -92,7 +97,26 @@ struct FolderResult: Identifiable {
         }
         self.formatSummary = summary
         self.primaryExtension = sortedFiles.first?.fileExtension.lowercased() ?? ""
-        self.thumbnailQuery = isAudioFolder ? ThumbnailQueryBuilder.query(forFolderPath: folder) : ""
+
+        if video || audio {
+            let kind: ThumbnailMediaKind = (video && !audio) ? .video : .audio
+            var pair = ThumbnailQueryBuilder.queries(forFolderPath: folder, fallbackSearch: searchQuery, isVideo: kind == .video)
+            // If folder name was generic ("Downloads", "Movies") and yielded only fallback, try first filename too.
+            if pair.primary.isEmpty, let firstFile = sortedFiles.first {
+                pair.primary = ThumbnailQueryBuilder.query(forFilename: firstFile.filename, folderName: "", isVideo: kind == .video)
+            }
+            if !pair.primary.isEmpty || !pair.fallback.isEmpty {
+                self.thumbnailSource = .remoteMedia(
+                    query: pair.primary.isEmpty ? pair.fallback : pair.primary,
+                    fallbackQuery: pair.fallback,
+                    kind: kind
+                )
+            } else {
+                self.thumbnailSource = nil
+            }
+        } else {
+            self.thumbnailSource = nil
+        }
     }
 }
 
@@ -387,7 +411,8 @@ final class SearchStore: ObservableObject {
                 images: images[key] ?? [],
                 slotFree: entry.slotFree,
                 speed: entry.speed,
-                queueLength: entry.queue
+                queueLength: entry.queue,
+                searchQuery: tab.query
             )
         }
         let kept = all.filter { filters.accepts($0) }
