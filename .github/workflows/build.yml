@@ -17,7 +17,8 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: macos-15-intel
+    runs-on: macos-15
+    timeout-minutes: 25
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.version.outputs.build }}
@@ -57,6 +58,22 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: .spm-packages
+          key: spm-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project colon3.xcodeproj \
+            -scheme colon3 \
+            -clonedSourcePackagesDirPath .spm-packages \
+            -skipPackagePluginValidation
+
       - name: Build
         run: |
           set -o pipefail
@@ -67,6 +84,8 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            -clonedSourcePackagesDirPath .spm-packages \
+            -skipPackagePluginValidation \
             MARKETING_VERSION="${{ steps.version.outputs.version }}" \
             CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
             COLON3_CHANNEL="${{ steps.version.outputs.channel }}" \
