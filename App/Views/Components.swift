@@ -74,6 +74,69 @@ struct FolderIconCard: View {
     }
 }
 
+/// Async thumbnail view backed by `ThumbnailStore` (album art, video frames including MKV, local images),
+/// falling back instantly to `FolderIconCard` while loading or when no artwork exists.
+struct ThumbnailView: View {
+    let source: ThumbnailSource?
+    let placeholderLabel: String
+    var extensionHint: String = ""
+    var size: CGFloat = 54
+    var cornerRadius: CGFloat = 10
+    var showVideoPlayBadge: Bool = false
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var image: UIImage?
+    @State private var loadedKey: String?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .transition(.opacity)
+            } else {
+                FolderIconCard(
+                    label: placeholderLabel,
+                    extensionHint: extensionHint,
+                    size: size,
+                    cornerRadius: cornerRadius
+                )
+            }
+
+            if showVideoPlayBadge && image != nil {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: max(16, size * 0.36)))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Color.black.opacity(0.55))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        }
+        .task(id: source?.cacheKey) {
+            guard let source else {
+                image = nil
+                loadedKey = nil
+                return
+            }
+            if loadedKey != source.cacheKey {
+                image = nil
+            }
+            let maxPixel = Int(size * displayScale)
+            let loaded = await ThumbnailStore.shared.image(for: source, maxPixel: maxPixel)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                image = loaded
+            }
+            loadedKey = source.cacheKey
+        }
+    }
+}
+
 /// Live presence indicator for Soulseek peers.
 struct UserStatusDot: View {
     let status: UserStatus?

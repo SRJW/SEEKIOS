@@ -1,4 +1,14 @@
 import SwiftUI
+import UIKit
+
+final class SeekiosAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationManager.shared.supportedOrientations
+    }
+}
 
 /// Single owner of Seekios's Soulseek-focused service graph, held in `@StateObject` so SwiftUI
 /// never recreates services or leaks `TransferMonitor` across `App` struct re-evaluations.
@@ -27,6 +37,7 @@ final class AppContainer: ObservableObject {
 
 @main
 struct Colon3App: App {
+    @UIApplicationDelegateAdaptor(SeekiosAppDelegate.self) private var appDelegate
     @StateObject private var app = AppContainer()
     @Environment(\.scenePhase) private var scenePhase
     @State private var wasInBackground = false

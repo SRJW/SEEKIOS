@@ -27,6 +27,7 @@ struct SettingsView: View {
     @State private var didSeedUsername = false
     @State private var password = ""
     @State private var cleanupMessage: String?
+    @State private var thumbnailCacheBytes: UInt64 = 0
 
     private static let speedPresetsKBps = [0, 250, 500, 1024, 2048, 5120, 10240]
 
@@ -182,14 +183,23 @@ struct SettingsView: View {
                     LabeledContent("Music Folder", value: "\(Formatting.bytes(files.storage.musicBytes)) (\(files.storage.audioFileCount))")
                     LabeledContent("Downloads Folder", value: "\(Formatting.bytes(files.storage.downloadsBytes)) (\(files.storage.otherFileCount))")
                     LabeledContent("Incomplete Partials", value: "\(Formatting.bytes(files.storage.incompleteBytes)) (\(files.storage.incompleteCount))")
+                    LabeledContent("Thumbnail Cache", value: Formatting.bytes(thumbnailCacheBytes))
                     Button("Refresh Storage Count") {
                         files.rescan()
+                        Task { thumbnailCacheBytes = await ThumbnailStore.shared.cacheBytes() }
                     }
                     Button("Clean Orphaned Partial Files") {
                         let removed = soulseek.cleanOrphanedPartials()
                         cleanupMessage = removed == 0
                             ? "No orphaned partial files found."
                             : "Removed \(removed) orphaned partial file\(removed == 1 ? "" : "s")."
+                    }
+                    Button("Clear Thumbnail Cache") {
+                        Task {
+                            await ThumbnailStore.shared.clearCache()
+                            thumbnailCacheBytes = await ThumbnailStore.shared.cacheBytes()
+                            cleanupMessage = "Thumbnail cache cleared."
+                        }
                     }
                     if let cleanupMessage {
                         Text(cleanupMessage)
@@ -212,6 +222,9 @@ struct SettingsView: View {
                     username = soulseek.username
                 }
                 files.rescan()
+            }
+            .task {
+                thumbnailCacheBytes = await ThumbnailStore.shared.cacheBytes()
             }
         }
     }

@@ -254,8 +254,20 @@ struct LocalDirectoryContentView: View {
     }
 
     private func directoryRow(_ entry: LocalEntry) -> some View {
-        HStack(spacing: 12) {
-            FolderIconCard(label: entry.name, extensionHint: "", size: 42, cornerRadius: 8)
+        let thumbSource: ThumbnailSource? = scope == .music
+            ? {
+                let q = ThumbnailQueryBuilder.query(forFolderPath: entry.name)
+                return q.isEmpty ? nil : .remoteAlbum(query: q)
+            }()
+            : nil
+        return HStack(spacing: 12) {
+            ThumbnailView(
+                source: thumbSource,
+                placeholderLabel: entry.name,
+                extensionHint: "",
+                size: 44,
+                cornerRadius: 8
+            )
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.name)
                     .lineLimit(1)
@@ -269,6 +281,16 @@ struct LocalDirectoryContentView: View {
     private func fileRow(_ entry: LocalEntry) -> some View {
         let ext = entry.url.pathExtension.lowercased()
         let isVideo = VideoFileSupport.isVideoExtension(ext)
+        let isAudio = LocalFilesStore.audioExtensions.contains(ext)
+        let isImage = LocalFilesStore.imageExtensions.contains(ext)
+        let thumbSource: ThumbnailSource? = (isVideo || isAudio || isImage)
+            ? .localFile(
+                url: entry.url,
+                fallbackQuery: isAudio
+                    ? ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: directory.lastPathComponent)
+                    : nil
+            )
+            : nil
 
         return HStack(spacing: 12) {
             Button {
@@ -279,7 +301,14 @@ struct LocalDirectoryContentView: View {
                 }
             } label: {
                 HStack(spacing: 12) {
-                    FolderIconCard(label: entry.name, extensionHint: ext, size: 42, cornerRadius: 8)
+                    ThumbnailView(
+                        source: thumbSource,
+                        placeholderLabel: entry.name,
+                        extensionHint: ext,
+                        size: 44,
+                        cornerRadius: 8,
+                        showVideoPlayBadge: isVideo
+                    )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.name)
                             .foregroundStyle(.primary)

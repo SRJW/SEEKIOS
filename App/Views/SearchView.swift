@@ -593,8 +593,9 @@ struct FolderRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            FolderIconCard(
-                label: folder.name,
+            ThumbnailView(
+                source: folder.thumbnailQuery.isEmpty ? nil : .remoteAlbum(query: folder.thumbnailQuery),
+                placeholderLabel: folder.name,
                 extensionHint: folder.primaryExtension,
                 size: 56,
                 cornerRadius: 9
@@ -674,8 +675,9 @@ struct FolderDetailView: View {
             List {
                 Section {
                     HStack(spacing: 16) {
-                        FolderIconCard(
-                            label: folder.name,
+                        ThumbnailView(
+                            source: folder.thumbnailQuery.isEmpty ? nil : .remoteAlbum(query: folder.thumbnailQuery),
+                            placeholderLabel: folder.name,
                             extensionHint: folder.primaryExtension,
                             size: 88,
                             cornerRadius: 12
@@ -1166,8 +1168,25 @@ struct FileRow: View {
     var onBrowseFolder: ((BrowseTarget) -> Void)? = nil
     @EnvironmentObject private var soulseek: SoulseekModel
 
+    private var flatThumbnailSource: ThumbnailSource? {
+        guard showUserBadge else { return nil }
+        guard LocalFilesStore.audioExtensions.contains(file.fileExtension.lowercased()) else { return nil }
+        let q = ThumbnailQueryBuilder.query(forFolderPath: file.folder)
+        let resolved = q.isEmpty ? ThumbnailQueryBuilder.query(forFilename: file.filename, folderName: file.folderName) : q
+        return resolved.isEmpty ? nil : .remoteAlbum(query: resolved)
+    }
+
     var body: some View {
-        HStack {
+        HStack(spacing: 10) {
+            if showUserBadge {
+                ThumbnailView(
+                    source: flatThumbnailSource,
+                    placeholderLabel: file.folderName.isEmpty ? file.filename : file.folderName,
+                    extensionHint: file.fileExtension,
+                    size: 44,
+                    cornerRadius: 8
+                )
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(file.filename)

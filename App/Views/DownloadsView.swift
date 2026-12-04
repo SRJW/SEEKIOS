@@ -524,9 +524,20 @@ struct DownloadsView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 14)
 
-                        Image(systemName: group.isUserGroup ? "person.crop.circle.fill" : "folder.fill")
-                            .font(.title3)
-                            .foregroundStyle(.tint)
+                        if group.isUserGroup {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.title2)
+                                .foregroundStyle(.tint)
+                        } else {
+                            ThumbnailView(
+                                source: groupThumbnailSource(for: group),
+                                placeholderLabel: group.title,
+                                extensionHint: group.items.first?.fileExtension ?? "",
+                                size: 38,
+                                cornerRadius: 7,
+                                showVideoPlayBadge: group.items.first.map { VideoFileSupport.isVideoExtension($0.fileExtension) && $0.isCompleted } ?? false
+                            )
+                        }
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(group.title)
@@ -622,6 +633,26 @@ struct DownloadsView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func groupThumbnailSource(for group: DownloadGroup) -> ThumbnailSource? {
+        if let completedItem = group.items.first(where: { item in
+            if case .completed = item.state { return true }
+            return false
+        }), case let .completed(url) = completedItem.state {
+            let ext = completedItem.fileExtension
+            let fallback: String? = LocalFilesStore.audioExtensions.contains(ext)
+                ? ThumbnailQueryBuilder.query(forFolderPath: group.folderPath)
+                : nil
+            return .localFile(url: url, fallbackQuery: fallback)
+        }
+        if group.items.contains(where: { LocalFilesStore.audioExtensions.contains($0.fileExtension) }) {
+            let query = ThumbnailQueryBuilder.query(forFolderPath: group.folderPath)
+            if !query.isEmpty {
+                return .remoteAlbum(query: query)
+            }
+        }
+        return nil
     }
 
     private func downloadRowView(_ item: DownloadItem, showPeer: Bool) -> some View {
@@ -918,14 +949,33 @@ struct DownloadRow: View {
         onPreview(url)
     }
 
+    private var thumbnailSource: ThumbnailSource? {
+        let fallbackAudioQuery: String? = isAudio
+            ? ThumbnailQueryBuilder.query(forFilename: item.filename, folderName: item.leafFolder)
+            : nil
+        if case let .completed(url) = item.state {
+            if isVideo || isAudio || LocalFilesStore.imageExtensions.contains(item.fileExtension) {
+                return .localFile(url: url, fallbackQuery: fallbackAudioQuery)
+            }
+            return nil
+        }
+        if let q = fallbackAudioQuery, !q.isEmpty {
+            return .remoteAlbum(query: q)
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: iconForExtension(item.fileExtension))
-                    .font(.body)
-                    .foregroundStyle(.tint)
-                    .frame(width: 22)
-                    .padding(.top, 2)
+            HStack(alignment: .center, spacing: 10) {
+                ThumbnailView(
+                    source: thumbnailSource,
+                    placeholderLabel: item.filename,
+                    extensionHint: item.fileExtension,
+                    size: 44,
+                    cornerRadius: 8,
+                    showVideoPlayBadge: isVideo && item.isCompleted
+                )
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.filename)
@@ -1215,9 +1265,22 @@ struct LocalFolderBrowserView: View {
                                         previewItem = QuickLookPreviewItem(url: entry.url)
                                     }
                                 } label: {
-                                    HStack {
-                                        Image(systemName: isVideo ? "film" : (isAudio ? "music.note" : "doc.fill"))
-                                            .foregroundStyle(.tint)
+                                    HStack(spacing: 10) {
+                                        ThumbnailView(
+                                            source: (isVideo || isAudio || LocalFilesStore.imageExtensions.contains(ext))
+                                                ? .localFile(
+                                                    url: entry.url,
+                                                    fallbackQuery: isAudio
+                                                        ? ThumbnailQueryBuilder.query(forFilename: entry.name, folderName: folderURL.lastPathComponent)
+                                                        : nil
+                                                )
+                                                : nil,
+                                            placeholderLabel: entry.name,
+                                            extensionHint: ext,
+                                            size: 40,
+                                            cornerRadius: 7,
+                                            showVideoPlayBadge: isVideo
+                                        )
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(entry.name)
                                                 .foregroundStyle(.primary)

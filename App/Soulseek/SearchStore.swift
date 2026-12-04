@@ -24,6 +24,7 @@ struct FolderResult: Identifiable {
     let qualityScore: Int
     let formatSummary: String
     let primaryExtension: String
+    let thumbnailQuery: String
 
     init(
         id: String,
@@ -91,6 +92,7 @@ struct FolderResult: Identifiable {
         }
         self.formatSummary = summary
         self.primaryExtension = sortedFiles.first?.fileExtension.lowercased() ?? ""
+        self.thumbnailQuery = isAudioFolder ? ThumbnailQueryBuilder.query(forFolderPath: folder) : ""
     }
 }
 
