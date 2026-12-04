@@ -635,7 +635,7 @@ struct DownloadsView: View {
         .padding(.vertical, 2)
     }
 
-    private func groupThumbnailSource(for group: DownloadGroup) -> ThumbnailSource? {
+    private func groupThumbnailSource(for group: TransferGroup) -> ThumbnailSource? {
         if let completedItem = group.items.first(where: { item in
             if case .completed = item.state { return true }
             return false
