@@ -10,8 +10,7 @@ packages:
   SoulseekKit:
     path: Packages/SoulseekKit
   SwiftVLC:
-    url: https://github.com/harflabs/SwiftVLC.git
-    exactVersion: 1.1.0-rc.4
+    path: Packages/SwiftVLC
 
 targets:
   colon3:

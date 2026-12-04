@@ -5,6 +5,8 @@ build/
 DerivedData/
 .build/
 .swiftpm/
+.spm-packages/
+Packages/SwiftVLC/
 Payload/
 *.ipa
 .DS_Store
