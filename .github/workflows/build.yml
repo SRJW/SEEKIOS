@@ -60,7 +60,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Packages/SwiftVLC
-          key: swiftvlc-v1.1.0-rc.4-v1
+          key: swiftvlc-v1.1.0-rc.4-v2
 
       - name: Fetch SwiftVLC & libvlc.xcframework
         if: steps.cache-swiftvlc.outputs.cache-hit != 'true'
@@ -82,7 +82,7 @@ jobs:
           rm -rf /tmp/libvlc.xcframework.zip /tmp/libvlc-unzip
 
           cat << 'EOF' > Packages/SwiftVLC/Package.swift
-          // swift-tools-version: 6.3
+          // swift-tools-version: 6.2
           import PackageDescription
 
           let package = Package(
