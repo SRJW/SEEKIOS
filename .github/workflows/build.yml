@@ -17,7 +17,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 25
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -92,7 +92,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_IDENTITY="" \
-            2>&1 | tee xcodebuild.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
+            2>&1 | tee xcodebuild.log | grep --line-buffered -E "SwiftCompile|CompileSwift|Ld |Signing|error:|BUILD (SUCCEEDED|FAILED)" || true
           if [ ! -f build/Build/Products/Release-iphoneos/colon3.app/colon3 ]; then
             echo "=== ERROR DE COMPILACION EN XCODE ==="
             grep -E "error:" xcodebuild.log -B 2 -A 2 || tail -n 50 xcodebuild.log
